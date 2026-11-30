@@ -32,6 +32,7 @@ func (ws *workersState) moveDownWorker() {
 
 	sender := newReliableSender(ws.logger, ws.incomingSeen)
 	ticker := time.NewTicker(time.Duration(SENDER_TICKER_MS) * time.Millisecond)
+	defer ticker.Stop()
 
 	for {
 		// POSSIBLY BLOCK reading the next packet we should move down the stack
@@ -39,7 +40,7 @@ func (ws *workersState) moveDownWorker() {
 		case packet := <-ws.controlToReliable:
 			// try to insert and schedule for immediate wakeup
 			if inserted := sender.TryInsertOutgoingPacket(packet); inserted {
-				ticker.Reset(time.Nanosecond)
+				ticker.Reset(time.Millisecond)
 			}
 
 		case seenPacket := <-sender.incomingSeen:
@@ -47,6 +48,9 @@ func (ws *workersState) moveDownWorker() {
 			// and add any id to the queue of packets to ack
 			sender.OnIncomingPacketSeen(seenPacket)
 			if shouldWakeup, when := sender.shouldWakeupAfterACK(time.Now()); shouldWakeup {
+				if when < time.Millisecond {
+					when = time.Millisecond
+				}
 				ticker.Reset(when)
 			}
 
@@ -60,16 +64,22 @@ func (ws *workersState) moveDownWorker() {
 }
 
 func (ws *workersState) blockOnTryingToSend(sender *reliableSender, ticker *time.Ticker) {
-	// First of all, we reset the ticker to the next timeout.
-	// By default, that's going to return one minute if there are no packets
-	// in the in-flight queue.
-	//
-	// nearestDeadlineTo(now) ensures that we do not receive a time before now, and
-	// that increments the passed moment by an epsilon if all deadlines are expired,
-	// so it should be safe to reset the ticker with that timeout.
 	now := time.Now()
-	timeout := inflightSequence(sender.inFlight).nearestDeadlineTo(now)
-	ticker.Reset(timeout.Sub(now))
+	// Always reset the ticker AFTER updating retransmission deadlines below,
+	// so expired packets never arm a tight spin loop.
+	rearmTicker := func() {
+		if len(sender.inFlight) == 0 && !sender.hasPendingACKs() {
+			ticker.Reset(time.Duration(SENDER_TICKER_MS) * time.Millisecond)
+			return
+		}
+		timeout := inflightSequence(sender.inFlight).nearestDeadlineTo(now)
+		dur := timeout.Sub(now)
+		if dur < 10*time.Millisecond {
+			dur = 10 * time.Millisecond
+		}
+		ticker.Reset(dur)
+	}
+
 	// figure out whether we need to send any packet here
 	scheduledNow := inflightSequence(sender.inFlight).readyToSend(now)
 
@@ -96,11 +106,13 @@ func (ws *workersState) blockOnTryingToSend(sender *reliableSender, ticker *time
 				return
 			}
 		}
+		rearmTicker()
 		return
 	}
 
 	// if there are no ACKs to send, our job here is done
 	if !sender.hasPendingACKs() {
+		rearmTicker()
 		return
 	}
 
@@ -108,6 +120,7 @@ func (ws *workersState) blockOnTryingToSend(sender *reliableSender, ticker *time
 	ACK, err := ws.sessionManager.NewACKForPacketIDs(sender.NextPacketIDsToACK())
 	if err != nil {
 		ws.logger.Warnf("moveDownWorker: tryToSend: cannot create ack: %v", err.Error())
+		rearmTicker()
 		return
 	}
 	ACK.Log(ws.logger, model.DirectionOutgoing)
@@ -116,6 +129,7 @@ func (ws *workersState) blockOnTryingToSend(sender *reliableSender, ticker *time
 	case <-ws.workersManager.ShouldShutdown():
 		return
 	}
+	rearmTicker()
 }
 
 // reliableSender keeps state about the in flight packet queue, and implements outgoingPacketHandler.
@@ -202,9 +216,9 @@ func (r *reliableSender) shouldWakeupAfterACK(t time.Time) (bool, time.Duration)
 	if r.pendingACKsToSend.Len() <= 0 {
 		return false, time.Minute
 	}
-	// for two or more ACKs pending, we want to send right now.
+	// for two or more ACKs pending, we want to send promptly without spinning CPU.
 	if r.pendingACKsToSend.Len() >= 2 {
-		return true, time.Nanosecond
+		return true, time.Millisecond
 	}
 	// if we've got a single ACK to send, we give it a grace period in case no other packets are
 	// scheduled to go out in this time.

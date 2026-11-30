@@ -558,28 +558,48 @@ class VegshVpnService : VpnService() {
         statsJob = serviceScope.launch {
             var lastRx = 0L
             var lastTx = 0L
+            var bgTick = 0
             while (isActive && isCurrentEpoch(epoch)) {
-                delay(1000)
+                val fg = VpnRuntimeState.isUiInForeground
+                if (fg) {
+                    delay(1000)
+                    bgTick = 0
+                } else {
+                    // When app is in background, avoid waking JNI/WireGuard IpcGet every second.
+                    // Check liveness only once every 10s so background CPU stays near 0%.
+                    delay(2000)
+                    bgTick++
+                    if (bgTick < 5 && !VpnRuntimeState.isUiInForeground) {
+                        continue
+                    }
+                    bgTick = 0
+                }
                 if (!isCurrentEpoch(epoch)) break
                 val st = NativeVpnCore.getStatsParsed()
                 if (!st.running) {
-                    if (st.lastError.isNotBlank() && isCurrentEpoch(epoch)) {
-                        fail(epoch, humanizeError(st.lastError))
+                    if (isCurrentEpoch(epoch)) {
+                        if (st.lastError.isNotBlank()) {
+                            fail(epoch, humanizeError(st.lastError))
+                        } else {
+                            forceStopAsync()
+                        }
                     }
                     break
                 }
-                val rxDelta = (st.rxBytes - lastRx).coerceAtLeast(0L)
-                val txDelta = (st.txBytes - lastTx).coerceAtLeast(0L)
-                lastRx = st.rxBytes
-                lastTx = st.txBytes
-                if (isCurrentEpoch(epoch)) {
-                    VpnRuntimeState.update {
-                        it.copy(
-                            rxBytes = st.rxBytes,
-                            txBytes = st.txBytes,
-                            rxSpeedBps = rxDelta,
-                            txSpeedBps = txDelta
-                        )
+                if (st.rxBytes != lastRx || st.txBytes != lastTx || VpnRuntimeState.isUiInForeground) {
+                    val rxDelta = (st.rxBytes - lastRx).coerceAtLeast(0L)
+                    val txDelta = (st.txBytes - lastTx).coerceAtLeast(0L)
+                    lastRx = st.rxBytes
+                    lastTx = st.txBytes
+                    if (isCurrentEpoch(epoch)) {
+                        VpnRuntimeState.update {
+                            it.copy(
+                                rxBytes = st.rxBytes,
+                                txBytes = st.txBytes,
+                                rxSpeedBps = rxDelta,
+                                txSpeedBps = txDelta
+                            )
+                        }
                     }
                 }
             }

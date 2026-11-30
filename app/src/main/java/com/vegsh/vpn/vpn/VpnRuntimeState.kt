@@ -33,6 +33,9 @@ object VpnRuntimeState {
     private val _snapshot = MutableStateFlow(VpnRuntimeSnapshot())
     val snapshot: StateFlow<VpnRuntimeSnapshot> = _snapshot.asStateFlow()
 
+    @Volatile
+    var isUiInForeground: Boolean = false
+
     fun update(transform: (VpnRuntimeSnapshot) -> VpnRuntimeSnapshot) {
         _snapshot.value = transform(_snapshot.value)
     }

@@ -7,7 +7,9 @@ import android.view.ViewGroup
 import android.widget.Toast
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.Fragment
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.chip.Chip
@@ -119,12 +121,14 @@ class VpnGateFragment : Fragment() {
 
         // If user connects WARP while list was empty/failed, automatically fetch through the connected WARP
         viewLifecycleOwner.lifecycleScope.launch {
-            VpnRuntimeState.snapshot.collectLatest { snap ->
-                if (_binding == null) return@collectLatest
-                val connectedWarp = snap.state == ConnectionState.CONNECTED && snap.activeWarpEndpoint.isNotBlank()
-                if (connectedWarp && allNodes.isEmpty() && !isLoading && lastAutoRefreshWarpEp != snap.activeWarpEndpoint) {
-                    lastAutoRefreshWarpEp = snap.activeWarpEndpoint
-                    refreshFromNetwork()
+            viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                VpnRuntimeState.snapshot.collectLatest { snap ->
+                    if (_binding == null) return@collectLatest
+                    val connectedWarp = snap.state == ConnectionState.CONNECTED && snap.activeWarpEndpoint.isNotBlank()
+                    if (connectedWarp && allNodes.isEmpty() && !isLoading && lastAutoRefreshWarpEp != snap.activeWarpEndpoint) {
+                        lastAutoRefreshWarpEp = snap.activeWarpEndpoint
+                        refreshFromNetwork()
+                    }
                 }
             }
         }

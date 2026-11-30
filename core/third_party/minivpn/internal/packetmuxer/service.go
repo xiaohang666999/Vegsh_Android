@@ -121,6 +121,7 @@ func (ws *workersState) moveUpWorker() {
 	workerName := fmt.Sprintf("%s: moveUpWorker", serviceName)
 
 	defer func() {
+		ws.hardResetTicker.Stop()
 		ws.workersManager.OnWorkerDone(workerName)
 		ws.workersManager.StartShutdown()
 	}()

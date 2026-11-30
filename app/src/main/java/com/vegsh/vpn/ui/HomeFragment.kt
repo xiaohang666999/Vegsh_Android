@@ -33,6 +33,8 @@ class HomeFragment : Fragment() {
     private lateinit var store: PrefsStore
     private lateinit var warpRepo: WarpRepository
     private var isCheckingUpdate: Boolean = false
+    private var lastRenderedState: ConnectionState? = null
+    private var lastRenderedExitNode: String? = null
 
     override fun onCreateView(
         inflater: LayoutInflater,
@@ -182,9 +184,15 @@ class HomeFragment : Fragment() {
 
     private fun renderRuntimeState(snap: VpnRuntimeSnapshot) {
         val ctx = requireContext()
+        val stateOrExitChanged = lastRenderedState != snap.state || lastRenderedExitNode != snap.activeExitNode
+        lastRenderedState = snap.state
+        lastRenderedExitNode = snap.activeExitNode
+
         when (snap.state) {
             ConnectionState.CONNECTED -> {
-                refreshTopologyAndPerApp()
+                if (stateOrExitChanged) {
+                    refreshTopologyAndPerApp()
+                }
                 binding.tvConnectLabel.text = "已连接 · 点击断开"
                 binding.ivPowerIcon.setColorFilter(ContextCompat.getColor(ctx, R.color.accent_primary))
                 binding.tvStatusText.text = buildString {
@@ -269,6 +277,8 @@ class HomeFragment : Fragment() {
     }
 
     override fun onDestroyView() {
+        lastRenderedState = null
+        lastRenderedExitNode = null
         super.onDestroyView()
         _binding = null
     }

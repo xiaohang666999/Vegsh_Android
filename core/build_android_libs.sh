@@ -1,13 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-export GOCACHE="${GOCACHE:-/opt/android-env/go-cache/build}"
-export GOPATH="${GOPATH:-/opt/android-env/go-cache/pkg}"
-export PATH="/opt/android-env/go/bin:$PATH"
-
-NDK_TOOLCHAIN="/opt/android-env/sdk/ndk/26.3.11579264/toolchains/llvm/prebuilt/linux-x86_64/bin"
-OUT_BASE="/home/user/vegsh/app/src/main/jniLibs"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+NDK_HOME="${ANDROID_NDK_HOME:-/opt/android-env/sdk/ndk/26.3.11579264}"
+NDK_TOOLCHAIN="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+OUT_BASE="$SCRIPT_DIR/../app/src/main/jniLibs"
 
 cd "$SCRIPT_DIR"
 
