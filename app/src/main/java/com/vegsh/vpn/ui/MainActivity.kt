@@ -96,6 +96,15 @@ class MainActivity : AppCompatActivity() {
         binding.bottomNav.selectedItemId = R.id.nav_home
     }
 
+    fun connectVpnNow() {
+        val prepareIntent = VpnService.prepare(this)
+        if (prepareIntent != null) {
+            vpnPermissionLauncher.launch(prepareIntent)
+        } else {
+            startVegshService()
+        }
+    }
+
     fun toggleVpnConnection() {
         val current = VpnRuntimeState.snapshot.value.state
         if (current == ConnectionState.CONNECTED ||
@@ -105,12 +114,7 @@ class MainActivity : AppCompatActivity() {
             stopVegshService()
             return
         }
-        val prepareIntent = VpnService.prepare(this)
-        if (prepareIntent != null) {
-            vpnPermissionLauncher.launch(prepareIntent)
-        } else {
-            startVegshService()
-        }
+        connectVpnNow()
     }
 
     private fun startVegshService() {

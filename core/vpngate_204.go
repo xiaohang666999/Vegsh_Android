@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,15 +21,15 @@ import (
 	"golang.zx2c4.com/wireguard/tun/netstack"
 )
 
-const defaultGstaticFallbackIP = "142.250.196.131"
+const defaultGoogle204FallbackIP = "142.250.196.132"
 
-// resolveGstaticIPv4 resolves www.gstatic.com via 1.1.1.1 inside WARP (or direct resolver)
-// so Google 204 probes always hit a fresh Google edge IPv4 without China DNS poisoning.
+// resolveGstaticIPv4 resolves www.google.com via 1.1.1.1 inside WARP (or direct resolver)
+// so Google 204 probes always hit a fresh www.google.com IPv4 without DNS poisoning.
 func resolveGstaticIPv4(ctx context.Context, resolver *net.Resolver) string {
 	if resolver == nil {
 		resolver = net.DefaultResolver
 	}
-	for _, host := range []string{"www.gstatic.com", "connectivitycheck.gstatic.com"} {
+	for _, host := range []string{"www.google.com"} {
 		rCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
 		ips, err := resolver.LookupHost(rCtx, host)
 		cancel()
@@ -40,12 +41,12 @@ func resolveGstaticIPv4(ctx context.Context, resolver *net.Resolver) string {
 			}
 		}
 	}
-	return defaultGstaticFallbackIP
+	return defaultGoogle204FallbackIP
 }
 
 // probeOpenVPNGoogle204 attaches an ephemeral userspace netstack TUN onto an
-// already-connected minivpn OpenVPN TUN, executes a real HTTP GET
-// `http://www.gstatic.com/generate_204` through the tunnel, verifies HTTP 204,
+// already-connected minivpn OpenVPN TUN, executes a real HTTPS GET
+// `https://www.google.com/generate_204` through the tunnel, verifies HTTP 204,
 // and cleanly detaches (leaving ovpnTun completely intact and reusable!).
 func probeOpenVPNGoogle204(
 	ctx context.Context,
@@ -58,7 +59,7 @@ func probeOpenVPNGoogle204(
 		localAddr = netip.MustParseAddr("10.211.1.2")
 	}
 	if targetIPv4 == "" {
-		targetIPv4 = defaultGstaticFallbackIP
+		targetIPv4 = defaultGoogle204FallbackIP
 	}
 
 	netTun, tnet, err := netstack.CreateNetTUN(
@@ -132,7 +133,7 @@ func probeOpenVPNGoogle204(
 	defer detach()
 
 	start := time.Now()
-	tcpConn, err := tnet.DialContext(ctx, "tcp", net.JoinHostPort(targetIPv4, "80"))
+	tcpConn, err := tnet.DialContext(ctx, "tcp", net.JoinHostPort(targetIPv4, "443"))
 	if err != nil {
 		return -1, fmt.Errorf("google 204 tcp dial failed: %w", err)
 	}
@@ -144,15 +145,24 @@ func probeOpenVPNGoogle204(
 		_ = tcpConn.SetDeadline(time.Now().Add(5 * time.Second))
 	}
 
+	tlsConn := tls.Client(tcpConn, &tls.Config{
+		ServerName:         "www.google.com",
+		InsecureSkipVerify: true,
+	})
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
+		return -1, fmt.Errorf("google 204 tls handshake failed: %w", err)
+	}
+	defer tlsConn.Close()
+
 	reqStr := "GET /generate_204 HTTP/1.1\r\n" +
-		"Host: www.gstatic.com\r\n" +
+		"Host: www.google.com\r\n" +
 		"User-Agent: Mozilla/5.0 (Linux; Android 14)\r\n" +
 		"Connection: close\r\n\r\n"
-	if _, err := tcpConn.Write([]byte(reqStr)); err != nil {
+	if _, err := tlsConn.Write([]byte(reqStr)); err != nil {
 		return -1, fmt.Errorf("google 204 write failed: %w", err)
 	}
 
-	br := bufio.NewReaderSize(tcpConn, 1024)
+	br := bufio.NewReaderSize(tlsConn, 1024)
 	statusLine, err := br.ReadString('\n')
 	if err != nil {
 		return -1, fmt.Errorf("google 204 read failed: %w", err)
@@ -501,7 +511,7 @@ func testSingleVpnGate204(
 		assignedIP = "10.211.1.2"
 	}
 
-	// Phase 2: Real HTTP GET http://www.gstatic.com/generate_204 inside the OpenVPN TUN
+	// Phase 2: Real HTTPS GET https://www.google.com/generate_204 inside the OpenVPN TUN
 	pingCtx, pingCancel := context.WithTimeout(nodeCtx, 4500*time.Millisecond)
 	rttMs, err := probeOpenVPNGoogle204(pingCtx, ovpnTun, assignedIP, gstaticIP)
 	pingCancel()

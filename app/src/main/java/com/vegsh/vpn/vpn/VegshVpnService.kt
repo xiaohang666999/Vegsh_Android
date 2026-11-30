@@ -97,6 +97,14 @@ class VegshVpnService : VpnService() {
             return
         }
 
+        // Tear down any previous active tunnel cleanly before starting a new connection
+        runCatching { NativeVpnCore.stopVpn() }
+        runCatching {
+            activePfd?.close()
+            activePfd = null
+        }
+        if (!isCurrentEpoch(epoch)) return
+
         try {
             when (mode) {
                 ProxyMode.WARP_DIRECT -> startWarpDirect(epoch)
