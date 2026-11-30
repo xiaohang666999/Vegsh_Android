@@ -12,6 +12,7 @@ import androidx.core.content.ContextCompat
 import androidx.fragment.app.Fragment
 import com.vegsh.vpn.R
 import com.vegsh.vpn.data.PrefsStore
+import com.vegsh.vpn.data.UpdateChecker
 import com.vegsh.vpn.databinding.ActivityMainBinding
 import com.vegsh.vpn.vpn.ConnectionState
 import com.vegsh.vpn.vpn.VegshVpnService
@@ -77,6 +78,11 @@ class MainActivity : AppCompatActivity() {
     override fun onStart() {
         super.onStart()
         VpnRuntimeState.isUiInForeground = true
+    }
+
+    override fun onResume() {
+        super.onResume()
+        UpdateChecker.tryResumePendingInstall(this)
     }
 
     override fun onStop() {
