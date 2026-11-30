@@ -34,8 +34,7 @@ class AboutFragment : Fragment() {
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
-        binding.tvAboutVersion.text =
-            "v${BuildConfig.VERSION_NAME} · 内置 wireguard-go + minivpn 链式内核"
+        binding.tvAboutVersion.text = "v${BuildConfig.VERSION_NAME}"
         binding.tvAboutRepoLink.text = UpdateChecker.GITHUB_REPO_URL
 
         val openRepo = {

@@ -12,7 +12,6 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.vegsh.vpn.BuildConfig
 import com.vegsh.vpn.R
-import com.vegsh.vpn.data.PerAppMode
 import com.vegsh.vpn.data.PrefsStore
 import com.vegsh.vpn.data.ProxyMode
 import com.vegsh.vpn.data.UpdateChecker
@@ -171,14 +170,6 @@ class HomeFragment : Fragment() {
             ProxyMode.WARP_DIRECT -> "路由链路：本机 → WARP [$warpDesc] (WireGuard)"
             ProxyMode.CHAIN_WARP_VPNGATE -> "链式路由：本机 → WARP [$warpDesc] → VPNGate [$vgDesc]"
             ProxyMode.VPNGATE_DIRECT -> "直连路由：本机 → VPNGate [$vgDesc] (OpenVPN)"
-        }
-
-        val perAppMode = store.getPerAppMode()
-        val count = store.getCheckedPackages().size
-        binding.tvPerAppSummary.text = when (perAppMode) {
-            PerAppMode.BYPASS_CHECKED -> "分应用规则：仅勾选的 $count 个应用直连，其余应用（含系统应用）走 VPN"
-            PerAppMode.PROXY_CHECKED -> "分应用规则：仅勾选的 $count 个应用走 VPN，其余应用直连"
-            PerAppMode.GLOBAL_ALL -> "分应用规则：全局代理（全部应用含系统应用走 VPN）"
         }
     }
 
