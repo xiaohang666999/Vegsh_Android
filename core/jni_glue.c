@@ -1,0 +1,144 @@
+//go:build android
+
+#include <jni.h>
+#include <stdlib.h>
+
+extern char* VegshGenerateKeyPair(void);
+extern char* VegshScanWarpEndpoints(char* req);
+extern char* VegshGetScanProgress(void);
+extern void VegshCancelWarpScan(void);
+extern char* VegshStartWireGuard(int tunFd, char* cfg);
+extern char* VegshPrepareChainWarpVpnGate(char* wgCfg, char* ovpn);
+extern char* VegshPrepareDirectVpnGate(char* ovpn);
+extern char* VegshAttachTunToOpenVPN(int tunFd);
+extern char* VegshStopVpn(void);
+extern char* VegshGetStats(void);
+extern char* VegshFetchVpnGateNodes(char* req);
+extern char* VegshPrepareChainWarpVpnGateAuto(char* req);
+extern char* VegshTestVpnGate204(char* req);
+extern char* VegshGetVpnGateTestProgress(void);
+extern void VegshCancelVpnGateTest(void);
+
+static jstring cstr_to_jstring_and_free(JNIEnv* env, char* s) {
+    if (s == NULL) {
+        return (*env)->NewStringUTF(env, "");
+    }
+    jstring js = (*env)->NewStringUTF(env, s);
+    free(s);
+    return js;
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_vegsh_vpn_core_NativeVpnCore_generateKeyPair(JNIEnv* env, jobject thiz) {
+    (void)thiz;
+    return cstr_to_jstring_and_free(env, VegshGenerateKeyPair());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_vegsh_vpn_core_NativeVpnCore_scanWarpEndpoints(JNIEnv* env, jobject thiz, jstring reqJson) {
+    (void)thiz;
+    const char* req = (*env)->GetStringUTFChars(env, reqJson, NULL);
+    char* res = VegshScanWarpEndpoints((char*)req);
+    (*env)->ReleaseStringUTFChars(env, reqJson, req);
+    return cstr_to_jstring_and_free(env, res);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_vegsh_vpn_core_NativeVpnCore_getScanProgress(JNIEnv* env, jobject thiz) {
+    (void)thiz;
+    return cstr_to_jstring_and_free(env, VegshGetScanProgress());
+}
+
+JNIEXPORT void JNICALL
+Java_com_vegsh_vpn_core_NativeVpnCore_cancelWarpScan(JNIEnv* env, jobject thiz) {
+    (void)env;
+    (void)thiz;
+    VegshCancelWarpScan();
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_vegsh_vpn_core_NativeVpnCore_startWireGuard(JNIEnv* env, jobject thiz, jint tunFd, jstring cfgJson) {
+    (void)thiz;
+    const char* cfg = (*env)->GetStringUTFChars(env, cfgJson, NULL);
+    char* res = VegshStartWireGuard((int)tunFd, (char*)cfg);
+    (*env)->ReleaseStringUTFChars(env, cfgJson, cfg);
+    return cstr_to_jstring_and_free(env, res);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_vegsh_vpn_core_NativeVpnCore_prepareChainWarpVpnGate(JNIEnv* env, jobject thiz, jstring wgCfgJson, jstring ovpnCfg) {
+    (void)thiz;
+    const char* wg = (*env)->GetStringUTFChars(env, wgCfgJson, NULL);
+    const char* ovpn = (*env)->GetStringUTFChars(env, ovpnCfg, NULL);
+    char* res = VegshPrepareChainWarpVpnGate((char*)wg, (char*)ovpn);
+    (*env)->ReleaseStringUTFChars(env, wgCfgJson, wg);
+    (*env)->ReleaseStringUTFChars(env, ovpnCfg, ovpn);
+    return cstr_to_jstring_and_free(env, res);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_vegsh_vpn_core_NativeVpnCore_prepareDirectVpnGate(JNIEnv* env, jobject thiz, jstring ovpnCfg) {
+    (void)thiz;
+    const char* ovpn = (*env)->GetStringUTFChars(env, ovpnCfg, NULL);
+    char* res = VegshPrepareDirectVpnGate((char*)ovpn);
+    (*env)->ReleaseStringUTFChars(env, ovpnCfg, ovpn);
+    return cstr_to_jstring_and_free(env, res);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_vegsh_vpn_core_NativeVpnCore_attachTunToOpenVPN(JNIEnv* env, jobject thiz, jint tunFd) {
+    (void)thiz;
+    return cstr_to_jstring_and_free(env, VegshAttachTunToOpenVPN((int)tunFd));
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_vegsh_vpn_core_NativeVpnCore_stopVpn(JNIEnv* env, jobject thiz) {
+    (void)thiz;
+    return cstr_to_jstring_and_free(env, VegshStopVpn());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_vegsh_vpn_core_NativeVpnCore_getStats(JNIEnv* env, jobject thiz) {
+    (void)thiz;
+    return cstr_to_jstring_and_free(env, VegshGetStats());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_vegsh_vpn_core_NativeVpnCore_fetchVpnGateNodes(JNIEnv* env, jobject thiz, jstring reqJson) {
+    (void)thiz;
+    const char* req = (*env)->GetStringUTFChars(env, reqJson, NULL);
+    char* res = VegshFetchVpnGateNodes((char*)req);
+    (*env)->ReleaseStringUTFChars(env, reqJson, req);
+    return cstr_to_jstring_and_free(env, res);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_vegsh_vpn_core_NativeVpnCore_prepareChainWarpVpnGateAuto(JNIEnv* env, jobject thiz, jstring reqJson) {
+    (void)thiz;
+    const char* req = (*env)->GetStringUTFChars(env, reqJson, NULL);
+    char* res = VegshPrepareChainWarpVpnGateAuto((char*)req);
+    (*env)->ReleaseStringUTFChars(env, reqJson, req);
+    return cstr_to_jstring_and_free(env, res);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_vegsh_vpn_core_NativeVpnCore_testVpnGate204(JNIEnv* env, jobject thiz, jstring reqJson) {
+    (void)thiz;
+    const char* req = (*env)->GetStringUTFChars(env, reqJson, NULL);
+    char* res = VegshTestVpnGate204((char*)req);
+    (*env)->ReleaseStringUTFChars(env, reqJson, req);
+    return cstr_to_jstring_and_free(env, res);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_vegsh_vpn_core_NativeVpnCore_getVpnGateTestProgress(JNIEnv* env, jobject thiz) {
+    (void)thiz;
+    return cstr_to_jstring_and_free(env, VegshGetVpnGateTestProgress());
+}
+
+JNIEXPORT void JNICALL
+Java_com_vegsh_vpn_core_NativeVpnCore_cancelVpnGateTest(JNIEnv* env, jobject thiz) {
+    (void)env;
+    (void)thiz;
+    VegshCancelVpnGateTest();
+}

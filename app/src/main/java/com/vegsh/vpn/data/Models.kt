@@ -1,0 +1,241 @@
+package com.vegsh.vpn.data
+
+import com.google.gson.annotations.SerializedName
+
+data class WarpAccount(
+    val deviceId: String = "",
+    val token: String = "",
+    val privateKey: String = "",
+    val publicKey: String = "",
+    val peerPublicKey: String = DEFAULT_WARP_PEER_PUBKEY,
+    val addressV4: String = "172.16.0.2",
+    val addressV6: String = "",
+    val clientId: String = "",
+    val reserved: List<Int> = listOf(0, 0, 0),
+    val registeredAt: Long = 0L
+) {
+    val isValid: Boolean
+        get() = deviceId.isNotBlank() && privateKey.isNotBlank() && peerPublicKey.isNotBlank()
+
+    companion object {
+        const val DEFAULT_WARP_PEER_PUBKEY = "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
+    }
+}
+
+data class WarpEndpoint(
+    val ip: String = "",
+    val port: Int = 2408,
+    val rttMs: Long = 9999L,
+    val colo: String = "",
+    val region: String = ""
+) {
+    val isIPv6: Boolean get() = ip.contains(":")
+    val address: String get() = if (isIPv6) "[$ip]:$port" else "$ip:$port"
+    val is8x: Boolean get() = ip.startsWith("8.")
+    val regionDisplay: String
+        get() = when {
+            region.isNotBlank() && colo.isNotBlank() && region != colo -> "$region · $colo"
+            region.isNotBlank() -> region
+            colo.isNotBlank() -> colo
+            else -> ""
+        }
+}
+
+data class WarpScanRequest(
+    val privateKey: String,
+    val peerPublicKey: String,
+    val addressV4: String = "172.16.0.2",
+    val reserved: List<Int>,
+    val cidrs: List<String> = emptyList(),
+    val scope: String = "all",
+    val ports: List<Int> = emptyList(),
+    val fastPorts: Boolean = true,
+    val probeColo: Boolean = true,
+    val concurrency: Int = 32,
+    val timeoutMs: Int = 1150,
+    val maxIps: Int = 0
+)
+
+data class WarpScanProgress(
+    val scanning: Boolean = false,
+    val scanned: Long = 0L,
+    val total: Long = 0L,
+    val found: Long = 0L,
+    val phase: String = "",
+    val nodes: List<WarpEndpoint>? = emptyList()
+)
+
+data class WireGuardNativeConfig(
+    val privateKey: String,
+    val peerPublicKey: String,
+    val endpoint: String,
+    val addressV4: String,
+    val addressV6: String,
+    val reserved: List<Int>,
+    val mtu: Int = 1280
+)
+
+data class EngineStats(
+    val running: Boolean = false,
+    val connecting: Boolean = false,
+    val mode: String = "idle",
+    val phase: String = "",
+    val endpoint: String = "",
+    val exitNode: String = "",
+    @SerializedName("assignedIp")
+    val assignedIp: String = "",
+    val rxBytes: Long = 0L,
+    val txBytes: Long = 0L,
+    val lastError: String = ""
+)
+
+data class VpnGateNode(
+    val hostName: String = "",
+    val ip: String = "",
+    val score: Long = 0L,
+    val ping: Int = -1,
+    val speedBps: Long = 0L,
+    val countryLong: String = "",
+    val countryShort: String = "",
+    val sessions: Int = 0,
+    val uptimeSec: Long = 0L,
+    val operator: String = "",
+    val ovpnBase64: String = "",
+    val ovpnDecoded: String = "",
+    val remoteHost: String = "",
+    val remotePort: Int = 0,
+    val protocol: String = "TCP",
+    val rdns: String = "",
+    val ispLabel: String = "",
+    val isJapanResidential: Boolean = false,
+    val liveRttMs: Long = -1L,
+    val google204Ms: Long = -1L,
+    val google204Tested: Boolean = false
+) {
+    val speedMbps: Double get() = speedBps / 1_000_000.0
+    val displayEndpoint: String get() = "${remoteHost.ifBlank { ip }}:$remotePort"
+    val nodeKey: String get() = "$ip:$remotePort"
+    val passedGoogle204: Boolean get() = google204Ms > 0L
+}
+
+data class ChainVpnGateCandidate(
+    val hostName: String = "",
+    val ip: String = "",
+    val remoteHost: String = "",
+    val remotePort: Int = 0,
+    val ispLabel: String = "",
+    val countryLong: String = "",
+    val ovpnDecoded: String = ""
+)
+
+data class ChainConnectRequest(
+    val warpConfig: WireGuardNativeConfig,
+    val candidates: List<ChainVpnGateCandidate>,
+    val pingTimeoutMs: Int = 5000
+)
+
+data class ChainConnectResponse(
+    val ok: Boolean = false,
+    val assignedIp: String = "",
+    val selectedIndex: Int = -1,
+    val selectedIp: String = "",
+    val selectedPort: Int = 0,
+    val selectedLabel: String = "",
+    val google204Ms: Long = -1L,
+    val triedCount: Int = 0,
+    val error: String = ""
+)
+
+data class VpnGateTestTarget(
+    val key: String = "",
+    val hostName: String = "",
+    val ip: String = "",
+    val remotePort: Int = 0,
+    val ovpnDecoded: String = ""
+)
+
+data class VpnGateTestRequest(
+    val useWarp: Boolean = true,
+    val preferActiveTunnel: Boolean = true,
+    val reusedPrimaryKey: Boolean = false,
+    val warpConfig: WireGuardNativeConfig? = null,
+    val nodes: List<VpnGateTestTarget> = emptyList(),
+    val concurrency: Int = 20,
+    val timeoutMs: Int = 10000
+)
+
+data class VpnGate204Result(
+    val key: String = "",
+    val rttMs: Long = -1L,
+    val error: String = ""
+)
+
+data class VpnGateTestProgress(
+    val testing: Boolean = false,
+    val tested: Int = 0,
+    val total: Int = 0,
+    val passed: Int = 0,
+    val phase: String = "",
+    val routeDesc: String = "",
+    val error: String = "",
+    val results: List<VpnGate204Result>? = emptyList()
+)
+
+data class VpnGateFetchRequest(
+    val useWarp: Boolean = true,
+    val preferActiveTunnel: Boolean = true,
+    val reusedPrimaryKey: Boolean = false,
+    val warpConfig: WireGuardNativeConfig? = null,
+    val probeJpNodes: Boolean = true,
+    val timeoutSec: Int = 45
+)
+
+data class VpnGateFetchResponse(
+    val nodes: List<VpnGateNode>? = emptyList(),
+    val viaWarp: Boolean = false,
+    val warpEndpoint: String = "",
+    val routeDesc: String = "",
+    val error: String = ""
+)
+
+data class VpnGateFetchResult(
+    val nodes: List<VpnGateNode>,
+    val viaWarp: Boolean,
+    val warpEndpoint: String,
+    val routeDesc: String
+)
+
+enum class ProxyMode(val label: String, val protocolDesc: String) {
+    WARP_DIRECT("WARP 直连 (默认)", "WireGuard"),
+    CHAIN_WARP_VPNGATE("链式代理 (WARP → VPNGate)", "WireGuard → OpenVPN"),
+    VPNGATE_DIRECT("仅 VPNGate 节点", "OpenVPN")
+}
+
+enum class PerAppMode(val title: String, val subtitle: String) {
+    BYPASS_CHECKED(
+        "仅勾选应用直连，其余应用（含系统应用）走VPN",
+        "未勾选的所有用户应用与系统应用均经过 VPN 隧道，勾选的应用直接连接网络"
+    ),
+    PROXY_CHECKED(
+        "仅勾选应用走VPN，其余应用直连",
+        "只有下方勾选的应用会走 VPN，其余所有应用直连"
+    ),
+    GLOBAL_ALL(
+        "全局代理（所有应用含系统应用走VPN）",
+        "设备上全部应用与系统服务均通过 VPN 代理"
+    )
+}
+
+data class AppEntry(
+    val packageName: String,
+    val label: String,
+    val isSystemApp: Boolean,
+    val isChecked: Boolean
+)
+
+data class OpenSourceItem(
+    val name: String,
+    val role: String,
+    val license: String,
+    val url: String
+)
