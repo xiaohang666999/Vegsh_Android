@@ -11,7 +11,7 @@ android {
         applicationId = "com.vegsh.vpn"
         minSdk = 24
         targetSdk = 34
-        versionCode = 13
+        versionCode = 14
         versionName = "1.1.0"
 
         ndk {
