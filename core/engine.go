@@ -865,6 +865,7 @@ func (e *VpnEngine) AttachTunToOpenVPN(tunFd int) error {
 	}
 	e.tunFile = tunFile
 	ovpnTun := e.ovpnTun
+	myAttemptID := e.attemptID
 
 	// TUN -> OpenVPN (uplink)
 	go func() {
@@ -873,7 +874,9 @@ func (e *VpnEngine) AttachTunToOpenVPN(tunFd int) error {
 			n, err := tunFile.Read(buf)
 			if err != nil {
 				if !errors.Is(err, io.EOF) && !errors.Is(err, os.ErrClosed) {
-					e.setLastError("tun read: " + err.Error())
+					e.handleTunnelDrop(myAttemptID, "tun read: "+err.Error())
+				} else {
+					e.handleTunnelDrop(myAttemptID, "")
 				}
 				return
 			}
@@ -888,7 +891,7 @@ func (e *VpnEngine) AttachTunToOpenVPN(tunFd int) error {
 			copy(pkt, buf[:n])
 			written, err := ovpnTun.Write(pkt)
 			if err != nil {
-				e.setLastError("ovpn write: " + err.Error())
+				e.handleTunnelDrop(myAttemptID, "ovpn write: "+err.Error())
 				return
 			}
 			e.txBytes.Add(int64(written))
@@ -902,7 +905,9 @@ func (e *VpnEngine) AttachTunToOpenVPN(tunFd int) error {
 			n, err := ovpnTun.Read(buf)
 			if err != nil {
 				if !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
-					e.setLastError("ovpn read: " + err.Error())
+					e.handleTunnelDrop(myAttemptID, "ovpn read: "+err.Error())
+				} else {
+					e.handleTunnelDrop(myAttemptID, "远端 OpenVPN 隧道已断开")
 				}
 				return
 			}
@@ -912,7 +917,9 @@ func (e *VpnEngine) AttachTunToOpenVPN(tunFd int) error {
 			written, err := tunFile.Write(buf[:n])
 			if err != nil {
 				if !errors.Is(err, os.ErrClosed) {
-					e.setLastError("tun write: " + err.Error())
+					e.handleTunnelDrop(myAttemptID, "tun write: "+err.Error())
+				} else {
+					e.handleTunnelDrop(myAttemptID, "")
 				}
 				return
 			}
@@ -921,6 +928,46 @@ func (e *VpnEngine) AttachTunToOpenVPN(tunFd int) error {
 	}()
 
 	return nil
+}
+
+// handleTunnelDrop cleanly tears down the active tunnel when either TUN or OpenVPN
+// fails unexpectedly in the background, preventing zombie goroutines and CPU burn.
+func (e *VpnEngine) handleTunnelDrop(myID uint64, reason string) {
+	e.mu.Lock()
+	if e.attemptID != myID || !e.running {
+		e.mu.Unlock()
+		return
+	}
+	e.running = false
+	e.mode = "idle"
+	if reason != "" && e.lastError == "" {
+		e.lastError = reason
+	}
+	cancel := e.cancel
+	tunFile := e.tunFile
+	ovpnTun := e.ovpnTun
+	wgDevice := e.wgDevice
+	e.cancel = nil
+	e.tunFile = nil
+	e.ovpnTun = nil
+	e.wgDevice = nil
+	e.wgNet = nil
+	e.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	go func() {
+		if tunFile != nil {
+			_ = tunFile.Close()
+		}
+		if ovpnTun != nil {
+			_ = ovpnTun.Close()
+		}
+		if wgDevice != nil {
+			wgDevice.Close()
+		}
+	}()
 }
 
 func (e *VpnEngine) setFailed(myID uint64, msg string) {

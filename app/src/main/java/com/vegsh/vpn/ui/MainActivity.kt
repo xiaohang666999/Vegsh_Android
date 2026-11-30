@@ -74,6 +74,16 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        VpnRuntimeState.isUiInForeground = true
+    }
+
+    override fun onStop() {
+        VpnRuntimeState.isUiInForeground = false
+        super.onStop()
+    }
+
     private fun switchFragment(fragment: Fragment, title: String, subtitle: String) {
         binding.toolbar.title = title
         binding.toolbar.subtitle = subtitle

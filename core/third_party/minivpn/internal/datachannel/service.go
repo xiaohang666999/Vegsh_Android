@@ -5,7 +5,6 @@ package datachannel
 //
 
 import (
-	"encoding/hex"
 	"fmt"
 	"sync"
 
@@ -154,14 +153,16 @@ func (ws *workersState) moveUpWorker() {
 			}
 
 			if len(decrypted) == 16 {
-				// TODO: should reply to this keepalive ping
-				// "2a 18 7b f3 64 1e b4 cb  07 ed 2d 0a 98 1f c7 48"
-				fmt.Println(hex.Dump(decrypted))
+				// OpenVPN OCC keepalive ping payload; ignore silently without burning CPU on stdout hex dumps.
 				continue
 			}
 
-			// POSSIBLY BLOCK writing up towards TUN
-			ws.dataToTUN <- decrypted
+			// POSSIBLY BLOCK writing up towards TUN, respecting shutdown so worker never leaks.
+			select {
+			case ws.dataToTUN <- decrypted:
+			case <-ws.workersManager.ShouldShutdown():
+				return
+			}
 		case <-ws.workersManager.ShouldShutdown():
 			return
 		}

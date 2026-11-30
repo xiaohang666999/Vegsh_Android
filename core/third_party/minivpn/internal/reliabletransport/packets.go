@@ -43,9 +43,17 @@ func (p *inFlightPacket) ScheduleForRetransmission(t time.Time) {
 
 // backoff will calculate the next retransmission interval.
 func (p *inFlightPacket) backoff() time.Duration {
-	backoff := time.Duration(1<<p.retries) * time.Second
 	maxBackoff := MAX_BACKOFF_SECONDS * time.Second
-	if backoff > maxBackoff {
+	if p.retries <= 0 {
+		return time.Second
+	}
+	// Guard against 64-bit integer shift overflow (e.g. retries >= 63 would wrap <= 0
+	// and cause a tight 1ns CPU spin loop in reliabletransport sender).
+	if p.retries >= 10 {
+		return maxBackoff
+	}
+	backoff := time.Duration(1<<p.retries) * time.Second
+	if backoff <= 0 || backoff > maxBackoff {
 		backoff = maxBackoff
 	}
 	return backoff
@@ -56,7 +64,7 @@ func (p *inFlightPacket) backoff() time.Duration {
 // packet)
 type inflightSequence []*inFlightPacket
 
-// nearestDeadlineTo returns the lower deadline to a passed reference time for all the packets in the inFlight queue. Used to re-arm the Ticker. We need to be careful and not pass a
+// nearestDeadlineTo returns the lower deadline to a passed reference time for all the packets in the inFlight queue. Used to re-arm the Ticker.
 func (seq inflightSequence) nearestDeadlineTo(t time.Time) time.Time {
 	// we default to a long wakeup
 	timeout := t.Add(time.Duration(SENDER_TICKER_MS) * time.Millisecond)
@@ -67,9 +75,10 @@ func (seq inflightSequence) nearestDeadlineTo(t time.Time) time.Time {
 		}
 	}
 
-	// what's past is past and we need to move on.
-	if timeout.Before(t) {
-		timeout = t.Add(time.Nanosecond)
+	// Never return a non-positive or sub-millisecond interval that could spin CPU.
+	minNext := t.Add(10 * time.Millisecond)
+	if timeout.Before(minNext) {
+		timeout = minNext
 	}
 	return timeout
 }
