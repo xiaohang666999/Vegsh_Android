@@ -62,16 +62,22 @@ class VpnGateFragment : Fragment() {
 
         adapter = VpnGateAdapter(
             onUseChain = { node ->
+                if (isTesting204) {
+                    stop204Test()
+                }
                 store.setSelectedVpnGateNode(node)
                 store.setProxyMode(ProxyMode.CHAIN_WARP_VPNGATE)
                 refreshSelectedBanner()
                 adapter.setSelected(node)
                 Toast.makeText(
                     requireContext(),
-                    "已设为链式出口 (WARP → ${formatRegionLabel(node)})",
+                    "正在启动链式代理 (WARP → ${formatRegionLabel(node)})…",
                     Toast.LENGTH_SHORT
                 ).show()
-                (activity as? MainActivity)?.navigateToHome()
+                (activity as? MainActivity)?.apply {
+                    navigateToHome()
+                    connectVpnNow()
+                }
             },
             onUseDirect = { node ->
                 store.setSelectedVpnGateNode(node)

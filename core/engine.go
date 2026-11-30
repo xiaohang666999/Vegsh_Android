@@ -606,7 +606,7 @@ func (e *VpnEngine) PrepareChainWarpVpnGateAuto(reqJSON string) string {
 	}
 	_ = probeConn.Close()
 
-	// Resolve www.gstatic.com IPv4 once through WARP 1.1.1.1:53
+	// Resolve www.google.com IPv4 once through WARP 1.1.1.1:53
 	warpResolver := &net.Resolver{
 		PreferGo: true,
 		Dial: func(c context.Context, network, address string) (net.Conn, error) {
