@@ -337,8 +337,8 @@ class VpnGateFragment : Fragment() {
         binding.tvSelectedVpnGate.text = if (sel == null) {
             "当前未选择 VPNGate 出口节点"
         } else {
-            val tag204 = if (sel.passedGoogle204) " · 204 ${sel.google204Ms}ms" else ""
-            "当前已选：${formatRegionLabel(sel)} · ${sel.displayEndpoint}$tag204"
+            val tagLatency = if (sel.passedGoogle204) " · ${sel.google204Ms}ms" else ""
+            "当前已选：${formatRegionLabel(sel)} · ${sel.displayEndpoint}$tagLatency"
         }
     }
 
@@ -382,11 +382,11 @@ class VpnGateFragment : Fragment() {
 
             holder.binding.tvVgCountryIsp.text = formatRegionLabel(item)
 
-            // Google 204 test badge
+            // Latency test badge
             when {
                 item.passedGoogle204 -> {
                     holder.binding.tvVg204Badge.visibility = View.VISIBLE
-                    holder.binding.tvVg204Badge.text = "204 · ${item.google204Ms}ms"
+                    holder.binding.tvVg204Badge.text = "${item.google204Ms}ms"
                     holder.binding.tvVg204Badge.setBackgroundColor(
                         ContextCompat.getColor(ctx, R.color.badge_green_bg)
                     )
@@ -396,7 +396,7 @@ class VpnGateFragment : Fragment() {
                 }
                 item.google204Tested -> {
                     holder.binding.tvVg204Badge.visibility = View.VISIBLE
-                    holder.binding.tvVg204Badge.text = "204 超时"
+                    holder.binding.tvVg204Badge.text = "超时"
                     holder.binding.tvVg204Badge.setBackgroundColor(
                         ContextCompat.getColor(ctx, R.color.chip_bg)
                     )
@@ -420,7 +420,7 @@ class VpnGateFragment : Fragment() {
             }
 
             val pingPart = when {
-                item.passedGoogle204 -> "204 ${item.google204Ms}ms"
+                item.passedGoogle204 -> "延迟 ${item.google204Ms}ms"
                 item.liveRttMs > 0 -> "握手 ${item.liveRttMs}ms"
                 item.ping >= 0 -> "报告 ${item.ping}ms"
                 else -> "延迟未知"

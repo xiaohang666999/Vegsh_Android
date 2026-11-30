@@ -246,15 +246,6 @@
                     android:text="路由链路：本机 → WARP 最低延迟节点 (WireGuard)"
                     android:textColor="@color/accent_secondary"
                     android:textSize="12sp" />
-
-                <TextView
-                    android:id="@+id/tvPerAppSummary"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="8dp"
-                    android:text="分应用规则：仅勾选应用直连，其余应用（含系统应用）走VPN"
-                    android:textColor="@color/text_secondary"
-                    android:textSize="12sp" />
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 

@@ -39,7 +39,7 @@
                 android:background="@color/badge_green_bg"
                 android:paddingHorizontal="7dp"
                 android:paddingVertical="2dp"
-                android:text="204 · 210ms"
+                android:text="210ms"
                 android:textColor="@color/accent_primary"
                 android:textSize="10.5sp"
                 android:textStyle="bold"

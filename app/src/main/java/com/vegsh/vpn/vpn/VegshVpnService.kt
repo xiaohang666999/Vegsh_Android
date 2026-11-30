@@ -304,7 +304,7 @@ class VegshVpnService : VpnService() {
         val assignedIp = chainResp.assignedIp
         updateConnecting(
             epoch,
-            "Google 204 通过 (${chainResp.google204Ms}ms)，正在绑定系统 VPN 接口…"
+            "连通性测试通过 (${chainResp.google204Ms}ms)，正在绑定系统 VPN 接口…"
         )
 
         val builder = buildBaseVpnBuilder(
@@ -337,13 +337,13 @@ class VegshVpnService : VpnService() {
             if (winningNode.ispLabel.isNotBlank()) append(winningNode.ispLabel).append(" · ")
             append(winningNode.displayEndpoint)
             if (chainResp.google204Ms > 0) {
-                append(" · 204 ").append(chainResp.google204Ms).append("ms")
+                append(" · ").append(chainResp.google204Ms).append("ms")
             }
         }
         val statusOverride = if (chainResp.triedCount > 1) {
-            "已连接 · Google 204 ${chainResp.google204Ms}ms (自动切换至第 ${chainResp.triedCount} 个节点)"
+            "已连接 · ${chainResp.google204Ms}ms (自动切换至第 ${chainResp.triedCount} 个节点)"
         } else {
-            "已连接 · WireGuard → OpenVPN (Google 204 ${chainResp.google204Ms}ms)"
+            "已连接 · WireGuard → OpenVPN (${chainResp.google204Ms}ms)"
         }
         onTunnelConnected(
             epoch = epoch,
