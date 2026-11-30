@@ -10,10 +10,12 @@ import androidx.fragment.app.Fragment
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import com.vegsh.vpn.BuildConfig
 import com.vegsh.vpn.R
 import com.vegsh.vpn.data.PerAppMode
 import com.vegsh.vpn.data.PrefsStore
 import com.vegsh.vpn.data.ProxyMode
+import com.vegsh.vpn.data.UpdateChecker
 import com.vegsh.vpn.data.WarpAccount
 import com.vegsh.vpn.data.WarpRepository
 import com.vegsh.vpn.databinding.FragmentHomeBinding
@@ -30,6 +32,7 @@ class HomeFragment : Fragment() {
 
     private lateinit var store: PrefsStore
     private lateinit var warpRepo: WarpRepository
+    private var isCheckingUpdate: Boolean = false
 
     override fun onCreateView(
         inflater: LayoutInflater,
@@ -55,6 +58,16 @@ class HomeFragment : Fragment() {
 
         binding.btnRegisterWarp.setOnClickListener {
             registerWarpAccount()
+        }
+
+        binding.tvHomeRepoLink.text = UpdateChecker.GITHUB_REPO_URL
+        binding.tvHomeVersionInfo.text =
+            "当前版本：v${BuildConfig.VERSION_NAME} · 点击上方链接访问 GitHub 开源仓库"
+        binding.tvHomeRepoLink.setOnClickListener {
+            UpdateChecker.openUrl(requireContext(), UpdateChecker.GITHUB_REPO_URL)
+        }
+        binding.btnCheckUpdateHome.setOnClickListener {
+            checkForUpdates()
         }
 
         viewLifecycleOwner.lifecycleScope.launch {
@@ -219,6 +232,39 @@ class HomeFragment : Fragment() {
             bytes < 1024L * 1024L -> String.format(Locale.US, "%.1f KB", bytes / 1024.0)
             bytes < 1024L * 1024L * 1024L -> String.format(Locale.US, "%.2f MB", bytes / (1024.0 * 1024.0))
             else -> String.format(Locale.US, "%.2f GB", bytes / (1024.0 * 1024.0 * 1024.0))
+        }
+    }
+
+    private fun checkForUpdates() {
+        if (isCheckingUpdate) return
+        isCheckingUpdate = true
+        binding.btnCheckUpdateHome.isEnabled = false
+        binding.btnCheckUpdateHome.text = "检查中…"
+        binding.tvHomeVersionInfo.text = "正在从 GitHub Releases 检查最新版本…"
+
+        viewLifecycleOwner.lifecycleScope.launch {
+            val res = UpdateChecker.checkLatestRelease(BuildConfig.VERSION_NAME)
+            isCheckingUpdate = false
+            if (_binding == null) return@launch
+            binding.btnCheckUpdateHome.isEnabled = true
+            binding.btnCheckUpdateHome.text = "检查更新"
+
+            res.onSuccess { info ->
+                binding.tvHomeVersionInfo.text = if (info.hasUpdate) {
+                    "发现新版本：v${info.latestVersion}（当前 v${info.currentVersion}）"
+                } else {
+                    "当前已是最新版本（v${info.currentVersion}）"
+                }
+                UpdateChecker.showUpdateDialog(requireContext(), info)
+            }.onFailure { err ->
+                val msg = err.message ?: "无法连接 GitHub"
+                binding.tvHomeVersionInfo.text = "检查更新失败：$msg"
+                Toast.makeText(
+                    requireContext(),
+                    "检查更新失败：$msg（可先开启代理后重试）",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
         }
     }
 
