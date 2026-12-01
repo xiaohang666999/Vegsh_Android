@@ -117,6 +117,50 @@ class PrefsStore(context: Context) {
         prefs.edit().putString(KEY_CACHED_VPNGATE, gson.toJson(nodes)).apply()
     }
 
+    fun getProtonAccount(): ProtonGuestAccount? {
+        val raw = prefs.getString(KEY_PROTON_ACCOUNT, null) ?: return null
+        return try {
+            gson.fromJson(raw, ProtonGuestAccount::class.java)?.takeIf { it.isValid }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    fun saveProtonAccount(account: ProtonGuestAccount) {
+        prefs.edit().putString(KEY_PROTON_ACCOUNT, gson.toJson(account)).apply()
+    }
+
+    fun getSelectedProtonServer(): ProtonServerNode? {
+        val raw = prefs.getString(KEY_SELECTED_PROTON, null) ?: return null
+        return try {
+            gson.fromJson(raw, ProtonServerNode::class.java)?.takeIf { it.entryIp.isNotBlank() }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    fun setSelectedProtonServer(node: ProtonServerNode?) {
+        if (node == null) {
+            prefs.edit().remove(KEY_SELECTED_PROTON).apply()
+        } else {
+            prefs.edit().putString(KEY_SELECTED_PROTON, gson.toJson(node)).apply()
+        }
+    }
+
+    fun getCachedProtonServers(): List<ProtonServerNode> {
+        val raw = prefs.getString(KEY_CACHED_PROTON, null) ?: return emptyList()
+        return try {
+            val type = object : TypeToken<List<ProtonServerNode>>() {}.type
+            gson.fromJson(raw, type) ?: emptyList()
+        } catch (_: Throwable) {
+            emptyList()
+        }
+    }
+
+    fun saveCachedProtonServers(nodes: List<ProtonServerNode>) {
+        prefs.edit().putString(KEY_CACHED_PROTON, gson.toJson(nodes)).apply()
+    }
+
     fun getPerAppMode(): PerAppMode {
         val name = prefs.getString(KEY_PER_APP_MODE, PerAppMode.BYPASS_CHECKED.name)
         return try {
@@ -147,6 +191,9 @@ class PrefsStore(context: Context) {
         private const val KEY_PROXY_MODE = "proxy_mode"
         private const val KEY_SELECTED_VPNGATE = "selected_vpngate"
         private const val KEY_CACHED_VPNGATE = "cached_vpngate"
+        private const val KEY_PROTON_ACCOUNT = "proton_guest_account"
+        private const val KEY_SELECTED_PROTON = "selected_proton_server"
+        private const val KEY_CACHED_PROTON = "cached_proton_servers"
         private const val KEY_PER_APP_MODE = "per_app_mode"
         private const val KEY_CHECKED_PACKAGES = "checked_packages"
     }

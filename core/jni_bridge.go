@@ -115,3 +115,35 @@ func VegshGetVpnGateTestProgress() *C.char {
 func VegshCancelVpnGateTest() {
 	CancelVpnGateTest()
 }
+
+//export VegshRegisterOrRefreshProtonGuest
+func VegshRegisterOrRefreshProtonGuest(reqCStr *C.char) *C.char {
+	req := C.GoString(reqCStr)
+	return C.CString(RegisterOrRefreshProtonGuest(req))
+}
+
+//export VegshPrepareChainWarpProton
+func VegshPrepareChainWarpProton(reqCStr *C.char) *C.char {
+	req := C.GoString(reqCStr)
+	return C.CString(globalEngine.PrepareChainWarpProton(req))
+}
+
+//export VegshAttachTunToProton
+func VegshAttachTunToProton(tunFd C.int, reqCStr *C.char) *C.char {
+	req := C.GoString(reqCStr)
+	if err := globalEngine.AttachTunToProton(int(tunFd), req); err != nil {
+		return C.CString("ERROR:" + err.Error())
+	}
+	return C.CString("")
+}
+
+//export VegshStartWarpWebProxy
+func VegshStartWarpWebProxy(reqCStr *C.char) *C.char {
+	req := C.GoString(reqCStr)
+	return C.CString(StartWarpWebProxy(req))
+}
+
+//export VegshStopWarpWebProxy
+func VegshStopWarpWebProxy() {
+	StopWarpWebProxy()
+}

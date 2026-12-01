@@ -36,6 +36,8 @@ class MainActivity : AppCompatActivity() {
         ActivityResultContracts.RequestPermission()
     ) { _ -> }
 
+    var pendingAutoRefreshProton: Boolean = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         binding = ActivityMainBinding.inflate(layoutInflater)
@@ -45,13 +47,13 @@ class MainActivity : AppCompatActivity() {
         requestNotificationPermissionIfNeeded()
 
         if (savedInstanceState == null) {
-            switchFragment(HomeFragment(), "vegsh", "WireGuard / 链式代理")
+            switchFragment(HomeFragment(), "Vegsh", null)
         }
 
         binding.bottomNav.setOnItemSelectedListener { item ->
             when (item.itemId) {
                 R.id.nav_home -> {
-                    switchFragment(HomeFragment(), "vegsh", "WireGuard / 链式代理")
+                    switchFragment(HomeFragment(), "Vegsh", null)
                     true
                 }
                 R.id.nav_warp -> {
@@ -59,7 +61,7 @@ class MainActivity : AppCompatActivity() {
                     true
                 }
                 R.id.nav_vpngate -> {
-                    switchFragment(VpnGateFragment(), "VPNGate 链式节点", "按国家/地区筛选 · 204 测速")
+                    switchFragment(VpnGateFragment(), "出口连接", "VPNGate 与 Proton VPN 出口节点")
                     true
                 }
                 R.id.nav_apps -> {
@@ -67,7 +69,7 @@ class MainActivity : AppCompatActivity() {
                     true
                 }
                 R.id.nav_about -> {
-                    switchFragment(AboutFragment(), "关于 vegsh", "开源项目与内置内核")
+                    switchFragment(AboutFragment(), "关于 Vegsh", "开源项目与内置内核")
                     true
                 }
                 else -> false
@@ -90,7 +92,7 @@ class MainActivity : AppCompatActivity() {
         super.onStop()
     }
 
-    private fun switchFragment(fragment: Fragment, title: String, subtitle: String) {
+    private fun switchFragment(fragment: Fragment, title: String, subtitle: String?) {
         binding.toolbar.title = title
         binding.toolbar.subtitle = subtitle
         supportFragmentManager.beginTransaction()
@@ -100,6 +102,19 @@ class MainActivity : AppCompatActivity() {
 
     fun navigateToHome() {
         binding.bottomNav.selectedItemId = R.id.nav_home
+    }
+
+    fun navigateToExitConnections(autoRefreshProton: Boolean = false) {
+        pendingAutoRefreshProton = autoRefreshProton
+        if (binding.bottomNav.selectedItemId == R.id.nav_vpngate) {
+            val current = supportFragmentManager.findFragmentById(R.id.fragmentContainer) as? VpnGateFragment
+            if (autoRefreshProton && current != null) {
+                pendingAutoRefreshProton = false
+                current.triggerProtonRefreshAndExpand()
+            }
+        } else {
+            binding.bottomNav.selectedItemId = R.id.nav_vpngate
+        }
     }
 
     fun connectVpnNow() {

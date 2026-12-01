@@ -18,6 +18,11 @@ extern char* VegshPrepareChainWarpVpnGateAuto(char* req);
 extern char* VegshTestVpnGate204(char* req);
 extern char* VegshGetVpnGateTestProgress(void);
 extern void VegshCancelVpnGateTest(void);
+extern char* VegshRegisterOrRefreshProtonGuest(char* req);
+extern char* VegshPrepareChainWarpProton(char* req);
+extern char* VegshAttachTunToProton(int tunFd, char* req);
+extern char* VegshStartWarpWebProxy(char* req);
+extern void VegshStopWarpWebProxy(void);
 
 static jstring cstr_to_jstring_and_free(JNIEnv* env, char* s) {
     if (s == NULL) {
@@ -141,4 +146,47 @@ Java_com_vegsh_vpn_core_NativeVpnCore_cancelVpnGateTest(JNIEnv* env, jobject thi
     (void)env;
     (void)thiz;
     VegshCancelVpnGateTest();
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_vegsh_vpn_core_NativeVpnCore_registerOrRefreshProtonGuest(JNIEnv* env, jobject thiz, jstring reqJson) {
+    (void)thiz;
+    const char* req = (*env)->GetStringUTFChars(env, reqJson, NULL);
+    char* res = VegshRegisterOrRefreshProtonGuest((char*)req);
+    (*env)->ReleaseStringUTFChars(env, reqJson, req);
+    return cstr_to_jstring_and_free(env, res);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_vegsh_vpn_core_NativeVpnCore_prepareChainWarpProton(JNIEnv* env, jobject thiz, jstring reqJson) {
+    (void)thiz;
+    const char* req = (*env)->GetStringUTFChars(env, reqJson, NULL);
+    char* res = VegshPrepareChainWarpProton((char*)req);
+    (*env)->ReleaseStringUTFChars(env, reqJson, req);
+    return cstr_to_jstring_and_free(env, res);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_vegsh_vpn_core_NativeVpnCore_attachTunToProton(JNIEnv* env, jobject thiz, jint tunFd, jstring reqJson) {
+    (void)thiz;
+    const char* req = (*env)->GetStringUTFChars(env, reqJson, NULL);
+    char* res = VegshAttachTunToProton((int)tunFd, (char*)req);
+    (*env)->ReleaseStringUTFChars(env, reqJson, req);
+    return cstr_to_jstring_and_free(env, res);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_vegsh_vpn_core_NativeVpnCore_startWarpWebProxy(JNIEnv* env, jobject thiz, jstring reqJson) {
+    (void)thiz;
+    const char* req = (*env)->GetStringUTFChars(env, reqJson, NULL);
+    char* res = VegshStartWarpWebProxy((char*)req);
+    (*env)->ReleaseStringUTFChars(env, reqJson, req);
+    return cstr_to_jstring_and_free(env, res);
+}
+
+JNIEXPORT void JNICALL
+Java_com_vegsh_vpn_core_NativeVpnCore_stopWarpWebProxy(JNIEnv* env, jobject thiz) {
+    (void)env;
+    (void)thiz;
+    VegshStopWarpWebProxy();
 }

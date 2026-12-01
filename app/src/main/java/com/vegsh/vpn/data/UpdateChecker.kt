@@ -97,7 +97,7 @@ object UpdateChecker {
                     }
 
                     val releaseName = root.get("name")?.asString?.trim().orEmpty()
-                        .ifBlank { "vegsh $tagName" }
+                        .ifBlank { "Vegsh $tagName" }
                     val releaseNotes = root.get("body")?.asString?.trim().orEmpty()
                         .ifBlank { "暂无更新日志，请前往 GitHub Release 页面查看详情。" }
                     val htmlUrl = root.get("html_url")?.asString?.trim().orEmpty()
@@ -419,7 +419,7 @@ object UpdateChecker {
             if (context is Activity && !context.isFinishing && !context.isDestroyed) {
                 MaterialAlertDialogBuilder(context)
                     .setTitle("需要「安装未知应用」权限")
-                    .setMessage("更新包已下载完成。请先在系统设置中允许 vegsh 安装未知应用，开启后返回应用将自动打开安装界面。")
+                    .setMessage("更新包已下载完成。请先在系统设置中允许 Vegsh 安装未知应用，开启后返回应用将自动打开安装界面。")
                     .setPositiveButton("前往开启") { _, _ ->
                         try {
                             val intent = Intent(
@@ -430,7 +430,7 @@ object UpdateChecker {
                         } catch (_: Throwable) {
                             Toast.makeText(
                                 context,
-                                "请手动前往系统设置允许 vegsh 安装未知应用",
+                                "请手动前往系统设置允许 Vegsh 安装未知应用",
                                 Toast.LENGTH_LONG
                             ).show()
                         }
@@ -446,7 +446,7 @@ object UpdateChecker {
             } else {
                 Toast.makeText(
                     context,
-                    "请先在系统设置中允许 vegsh 安装未知应用",
+                    "请先在系统设置中允许 Vegsh 安装未知应用",
                     Toast.LENGTH_LONG
                 ).show()
             }

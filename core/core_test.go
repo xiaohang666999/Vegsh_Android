@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"golang.org/x/crypto/curve25519"
@@ -112,5 +113,52 @@ func TestParseVpnGateCSV(t *testing.T) {
 	n := nodes[0]
 	if n.IP != "60.86.178.76" || n.RemotePort != 1752 || n.Protocol != "TCP" || n.CountryShort != "JP" {
 		t.Fatalf("unexpected parsed node: %+v", n)
+	}
+}
+
+func TestProtonKeyDerivationAndUAPI(t *testing.T) {
+	seedB64, pubPEM, wgPrivB64, err := generateProtonKeyPair()
+	if err != nil {
+		t.Fatalf("generateProtonKeyPair failed: %v", err)
+	}
+	seed, err := base64.StdEncoding.DecodeString(seedB64)
+	if err != nil || len(seed) != 32 {
+		t.Fatalf("unexpected seed length: %d, err=%v", len(seed), err)
+	}
+	pubPEM2, wgPrivB64_2, err := deriveProtonKeysFromSeed(seed)
+	if err != nil {
+		t.Fatalf("deriveProtonKeysFromSeed failed: %v", err)
+	}
+	if pubPEM != pubPEM2 || wgPrivB64 != wgPrivB64_2 {
+		t.Fatal("deterministic key derivation mismatch")
+	}
+	uapi, err := buildProtonUAPI(wgPrivB64, warpDefaultPeerPublicKey, "89.39.107.113", 51820)
+	if err != nil {
+		t.Fatalf("buildProtonUAPI failed: %v", err)
+	}
+	if len(uapi) < 100 {
+		t.Fatalf("unexpected uapi: %s", uapi)
+	}
+}
+
+func TestProtonHumanVerificationParsing(t *testing.T) {
+	raw := []byte(`{
+		"Code": 9001,
+		"Error": "For security reasons, please complete CAPTCHA.",
+		"Details": {
+			"HumanVerificationToken": "abc123TOKEN",
+			"HumanVerificationMethods": ["captcha"],
+			"WebUrl": "https://verify.proton.me/?methods=captcha&token=abc123TOKEN"
+		}
+	}`)
+	hv := parseProtonHVChallenge(raw, "uid-1", "tok-1")
+	if hv == nil {
+		t.Fatal("expected non-nil hv challenge")
+	}
+	if hv.Challenge.Token != "abc123TOKEN" || hv.Challenge.PendingUID != "uid-1" || hv.Challenge.PendingToken != "tok-1" {
+		t.Fatalf("unexpected challenge: %+v", hv.Challenge)
+	}
+	if !strings.Contains(hv.Challenge.WebURL, "embed=true") || !strings.Contains(hv.Challenge.WebURL, "verify.proton.me") {
+		t.Fatalf("expected embed=true verify url, got: %s", hv.Challenge.WebURL)
 	}
 }
