@@ -11,8 +11,8 @@ android {
         applicationId = "com.vegsh.vpn"
         minSdk = 24
         targetSdk = 34
-        versionCode = 14
-        versionName = "1.1.0"
+        versionCode = 17
+        versionName = "1.2.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
@@ -80,4 +80,5 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("com.google.code.gson:gson:2.11.0")
+    implementation("androidx.webkit:webkit:1.11.0")
 }

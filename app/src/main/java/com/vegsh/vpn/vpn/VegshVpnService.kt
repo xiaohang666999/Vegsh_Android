@@ -12,10 +12,15 @@ import android.os.ParcelFileDescriptor
 import androidx.core.app.NotificationCompat
 import com.vegsh.vpn.R
 import com.vegsh.vpn.core.NativeVpnCore
+import com.vegsh.vpn.data.AttachProtonRequest
 import com.vegsh.vpn.data.ChainConnectRequest
+import com.vegsh.vpn.data.ChainProtonRequest
 import com.vegsh.vpn.data.ChainVpnGateCandidate
 import com.vegsh.vpn.data.PerAppMode
 import com.vegsh.vpn.data.PrefsStore
+import com.vegsh.vpn.data.ProtonGuestAccount
+import com.vegsh.vpn.data.ProtonRepository
+import com.vegsh.vpn.data.ProtonServerNode
 import com.vegsh.vpn.data.ProxyMode
 import com.vegsh.vpn.data.VpnGateNode
 import com.vegsh.vpn.data.VpnGateRepository
@@ -68,7 +73,7 @@ class VegshVpnService : VpnService() {
             }
             ACTION_START, null -> {
                 val epoch = connectionEpoch.incrementAndGet()
-                startForegroundCompat("正在初始化 vegsh VPN 内核…")
+                startForegroundCompat("正在初始化 Vegsh VPN 内核…")
                 connectJob?.cancel()
                 statsJob?.cancel()
                 connectJob = serviceScope.launch {
@@ -109,6 +114,7 @@ class VegshVpnService : VpnService() {
             when (mode) {
                 ProxyMode.WARP_DIRECT -> startWarpDirect(epoch)
                 ProxyMode.CHAIN_WARP_VPNGATE -> startChainWarpVpnGate(epoch)
+                ProxyMode.CHAIN_WARP_PROTON -> startChainWarpProton(epoch)
                 ProxyMode.VPNGATE_DIRECT -> startDirectVpnGate(epoch)
             }
         } catch (_: CancellationException) {
@@ -154,7 +160,7 @@ class VegshVpnService : VpnService() {
         updateConnecting(epoch, "正在建立 WireGuard 隧道 (${endpoint.address})…")
 
         val builder = buildBaseVpnBuilder(
-            sessionName = "vegsh WireGuard",
+            sessionName = "Vegsh WireGuard",
             ipv4 = account.addressV4.ifBlank { "172.16.0.2" },
             ipv6 = account.addressV6,
             mtu = 1280,
@@ -316,7 +322,7 @@ class VegshVpnService : VpnService() {
         )
 
         val builder = buildBaseVpnBuilder(
-            sessionName = "vegsh Chain (${winningNode.hostName})",
+            sessionName = "Vegsh Chain (${winningNode.hostName})",
             ipv4 = assignedIp,
             ipv6 = "",
             mtu = 1400,
@@ -364,6 +370,160 @@ class VegshVpnService : VpnService() {
         )
     }
 
+    private suspend fun startChainWarpProton(epoch: Long) {
+        val (account, endpoint) = ensureWarpAccountAndEndpoint(epoch)
+        if (!isCurrentEpoch(epoch)) throw CancellationException()
+
+        val protonAccount = store.getProtonAccount() ?: ProtonGuestAccount()
+        val selectedServer = store.getSelectedProtonServer()
+        val cachedServers = store.getCachedProtonServers()
+
+        val candidates: List<ProtonServerNode> = buildList {
+            if (selectedServer != null) {
+                add(selectedServer)
+            }
+            val preferredCountry = selectedServer?.exitCountry.orEmpty()
+            val remaining = cachedServers.filter { n ->
+                selectedServer == null || n.nodeKey != selectedServer.nodeKey
+            }.sortedWith(
+                compareByDescending<ProtonServerNode> {
+                    preferredCountry.isNotBlank() && it.exitCountry.equals(preferredCountry, ignoreCase = true)
+                }.thenBy { it.score }.thenBy { it.load }
+            )
+            addAll(remaining)
+        }
+
+        val firstLabel = selectedServer?.let { "${it.name} (${ProtonRepository.countryDisplayName(it.exitCountry)})" }
+            ?: "自动注册游客账号并挑选免费节点"
+        updateConnecting(
+            epoch,
+            "链式第1跳：连接 WARP (${endpoint.address}) → 第2跳：Proton VPN ($firstLabel)…"
+        )
+
+        val wgCfg = WireGuardNativeConfig(
+            privateKey = account.privateKey,
+            peerPublicKey = account.peerPublicKey,
+            endpoint = endpoint.address,
+            addressV4 = account.addressV4.ifBlank { "172.16.0.2" },
+            addressV6 = account.addressV6,
+            reserved = account.reserved,
+            mtu = 1420
+        )
+
+        val chainReq = ChainProtonRequest(
+            warpConfig = wgCfg,
+            account = protonAccount,
+            candidates = candidates,
+            pingTimeoutMs = 7000
+        )
+
+        val phasePoller = serviceScope.launch {
+            while (isActive && isCurrentEpoch(epoch)) {
+                delay(300)
+                val phase = NativeVpnCore.getStatsParsed().phase
+                if (phase.isNotBlank() && isCurrentEpoch(epoch)) {
+                    updateConnecting(epoch, phase)
+                }
+            }
+        }
+
+        val chainResp = try {
+            NativeVpnCore.prepareChainWarpProtonParsed(chainReq)
+        } finally {
+            phasePoller.cancel()
+        }
+
+        if (!isCurrentEpoch(epoch)) {
+            runCatching { NativeVpnCore.stopVpn() }
+            throw CancellationException()
+        }
+
+        chainResp.updatedAccount?.takeIf { it.isValid }?.let { updated ->
+            store.saveProtonAccount(updated)
+        }
+        chainResp.updatedServers?.takeIf { it.isNotEmpty() }?.let { updatedList ->
+            store.saveCachedProtonServers(updatedList)
+        }
+
+        val activeProtonAccount = chainResp.updatedAccount?.takeIf { it.isValid }
+            ?: store.getProtonAccount()
+            ?: protonAccount
+
+        val winningNode = chainResp.selectedServer
+        if (!chainResp.ok || winningNode == null || activeProtonAccount.wgPrivateKeyBase64.isBlank()) {
+            throw IllegalStateException(
+                humanizeError(chainResp.error.ifBlank { "WARP → Proton VPN 链式连接失败" })
+            )
+        }
+
+        store.setSelectedProtonServer(winningNode)
+
+        val assignedIp = chainResp.assignedIp.ifBlank { "10.2.0.2" }
+        updateConnecting(
+            epoch,
+            "Proton ${winningNode.name} 连通 (${chainResp.google204Ms}ms)，正在绑定系统 VPN 接口…"
+        )
+
+        val builder = buildBaseVpnBuilder(
+            sessionName = "Vegsh Proton (${winningNode.name})",
+            ipv4 = assignedIp,
+            ipv6 = "",
+            mtu = 1280,
+            dnsServers = listOf("10.2.0.1", "1.1.1.1")
+        )
+
+        val pfd = builder.establish() ?: throw IllegalStateException("系统未授予 VPN TUN 接口")
+        if (!isCurrentEpoch(epoch)) {
+            runCatching { pfd.close() }
+            runCatching { NativeVpnCore.stopVpn() }
+            throw CancellationException()
+        }
+        val tunFd = pfd.detachFd()
+
+        val attachReq = AttachProtonRequest(
+            wgPrivateKeyBase64 = activeProtonAccount.wgPrivateKeyBase64,
+            peerPublicKey = winningNode.x25519PublicKey,
+            entryIp = winningNode.entryIp,
+            port = if (winningNode.port > 0) winningNode.port else 51820,
+            mtu = 1280
+        )
+
+        NativeVpnCore.attachTunToProtonResult(tunFd, attachReq).getOrElse {
+            runCatching { NativeVpnCore.stopVpn() }
+            throw IllegalStateException("绑定 Proton 链式 TUN 失败: ${it.message}")
+        }
+
+        if (!isCurrentEpoch(epoch)) {
+            runCatching { NativeVpnCore.stopVpn() }
+            throw CancellationException()
+        }
+
+        val regionName = ProtonRepository.countryDisplayName(winningNode.exitCountry)
+        val exitTitle = buildString {
+            append("Proton ").append(winningNode.name).append(" · ").append(regionName)
+            if (winningNode.city.isNotBlank()) {
+                append(" ").append(winningNode.city)
+            }
+            if (chainResp.google204Ms > 0) {
+                append(" · ").append(chainResp.google204Ms).append("ms")
+            }
+        }
+        val statusOverride = if (chainResp.triedCount > 1) {
+            "已连接 · ${chainResp.google204Ms}ms (自动切换至第 ${chainResp.triedCount} 个 Proton 节点)"
+        } else {
+            "已连接 · WARP → Proton VPN (${chainResp.google204Ms}ms)"
+        }
+        onTunnelConnected(
+            epoch = epoch,
+            mode = ProxyMode.CHAIN_WARP_PROTON,
+            warpEndpoint = endpoint.address,
+            warpRttMs = endpoint.rttMs,
+            exitNode = exitTitle,
+            assignedIp = assignedIp,
+            customStatusMessage = statusOverride
+        )
+    }
+
     private suspend fun startDirectVpnGate(epoch: Long) {
         val vgNode = store.getSelectedVpnGateNode()
             ?: throw IllegalStateException("请先在「VPNGate」页选择一个节点")
@@ -403,7 +563,7 @@ class VegshVpnService : VpnService() {
         }
 
         val builder = buildBaseVpnBuilder(
-            sessionName = "vegsh VPNGate (${vgNode.hostName})",
+            sessionName = "Vegsh VPNGate (${vgNode.hostName})",
             ipv4 = assignedIp,
             ipv6 = "",
             mtu = 1400,
@@ -699,10 +859,10 @@ class VegshVpnService : VpnService() {
             val nm = getSystemService(NotificationManager::class.java)
             val ch = NotificationChannel(
                 CHANNEL_ID,
-                "vegsh VPN 状态",
+                "Vegsh VPN 状态",
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "vegsh 内置 WireGuard / 链式代理隧道运行通知"
+                description = "Vegsh 内置 WireGuard / 链式代理隧道运行通知"
             }
             nm.createNotificationChannel(ch)
         }
@@ -721,7 +881,7 @@ class VegshVpnService : VpnService() {
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_vpn_key)
-            .setContentTitle("vegsh VPN")
+            .setContentTitle("Vegsh VPN")
             .setContentText(text)
             .setOngoing(true)
             .setContentIntent(openIntent)

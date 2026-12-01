@@ -205,9 +205,115 @@ data class VpnGateFetchResult(
     val routeDesc: String
 )
 
+data class ProtonGuestAccount(
+    val uid: String = "",
+    val userId: String = "",
+    val accessToken: String = "",
+    val refreshToken: String = "",
+    val ed25519SeedBase64: String = "",
+    val wgPrivateKeyBase64: String = "",
+    val certSerial: String = "",
+    val certExpireAt: Long = 0L,
+    val certRefreshAt: Long = 0L,
+    val registeredAt: Long = 0L
+) {
+    val isValid: Boolean
+        get() = uid.isNotBlank() && accessToken.isNotBlank() && wgPrivateKeyBase64.isNotBlank()
+}
+
+data class ProtonServerNode(
+    val name: String = "",
+    val exitCountry: String = "",
+    val city: String = "",
+    val load: Int = 0,
+    val score: Double = 0.0,
+    val entryIp: String = "",
+    val exitIp: String = "",
+    val domain: String = "",
+    val x25519PublicKey: String = "",
+    val port: Int = 51820
+) {
+    val nodeKey: String get() = "$name|$entryIp"
+    val displayEndpoint: String get() = "$entryIp:${if (port > 0) port else 51820}"
+}
+
+data class ProtonHumanVerificationChallenge(
+    val token: String = "",
+    val methods: List<String> = emptyList(),
+    val webUrl: String = "",
+    val pendingUid: String = "",
+    val pendingToken: String = "",
+    val errorMessage: String = ""
+)
+
+data class ProtonGuestRequest(
+    val useWarp: Boolean = true,
+    val preferActiveTunnel: Boolean = true,
+    val reusedPrimaryKey: Boolean = false,
+    val warpConfig: WireGuardNativeConfig? = null,
+    val account: ProtonGuestAccount? = null,
+    val forceNewAccount: Boolean = false,
+    val forceRefreshCert: Boolean = false,
+    val timeoutSec: Int = 45,
+    val humanVerificationToken: String = "",
+    val humanVerificationType: String = "",
+    val pendingSessionUid: String = "",
+    val pendingSessionToken: String = ""
+)
+
+data class ProtonGuestResponse(
+    val ok: Boolean = false,
+    val account: ProtonGuestAccount? = null,
+    val servers: List<ProtonServerNode>? = emptyList(),
+    val routeDesc: String = "",
+    val error: String = "",
+    val humanVerification: ProtonHumanVerificationChallenge? = null
+)
+
+data class WarpWebProxyRequest(
+    val useWarp: Boolean = true,
+    val reusedPrimaryKey: Boolean = false,
+    val warpConfig: WireGuardNativeConfig? = null
+)
+
+data class WarpWebProxyResponse(
+    val ok: Boolean = false,
+    val port: Int = 0,
+    val routeDesc: String = "",
+    val error: String = ""
+)
+
+data class ChainProtonRequest(
+    val warpConfig: WireGuardNativeConfig,
+    val account: ProtonGuestAccount,
+    val candidates: List<ProtonServerNode>,
+    val pingTimeoutMs: Int = 7000
+)
+
+data class ChainProtonResponse(
+    val ok: Boolean = false,
+    val assignedIp: String = "",
+    val selectedIndex: Int = -1,
+    val selectedServer: ProtonServerNode? = null,
+    val google204Ms: Long = -1L,
+    val triedCount: Int = 0,
+    val updatedAccount: ProtonGuestAccount? = null,
+    val updatedServers: List<ProtonServerNode>? = emptyList(),
+    val error: String = ""
+)
+
+data class AttachProtonRequest(
+    val wgPrivateKeyBase64: String,
+    val peerPublicKey: String,
+    val entryIp: String,
+    val port: Int = 51820,
+    val mtu: Int = 1280
+)
+
 enum class ProxyMode(val label: String, val protocolDesc: String) {
     WARP_DIRECT("WARP 直连 (默认)", "WireGuard"),
     CHAIN_WARP_VPNGATE("链式代理 (WARP → VPNGate)", "WireGuard → OpenVPN"),
+    CHAIN_WARP_PROTON("链式代理 (WARP → Proton VPN)", "WireGuard → WireGuard"),
     VPNGATE_DIRECT("仅 VPNGate 节点", "OpenVPN")
 }
 

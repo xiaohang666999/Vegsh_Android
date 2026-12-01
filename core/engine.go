@@ -71,10 +71,11 @@ type VpnEngine struct {
 	pendingDev  *device.Device
 	pendingConn net.Conn
 
-	wgDevice *device.Device
-	wgNet    *netstack.Net
-	ovpnTun  *tunnel.TUN
-	tunFile  *os.File
+	wgDevice     *device.Device
+	protonDevice *device.Device
+	wgNet        *netstack.Net
+	ovpnTun      *tunnel.TUN
+	tunFile      *os.File
 
 	rxBytes atomic.Int64
 	txBytes atomic.Int64
@@ -1002,6 +1003,7 @@ func (e *VpnEngine) Stop() error {
 	tunFile := e.tunFile
 	ovpnTun := e.ovpnTun
 	wgDevice := e.wgDevice
+	protonDevice := e.protonDevice
 
 	e.connectCancel = nil
 	e.cancel = nil
@@ -1010,6 +1012,7 @@ func (e *VpnEngine) Stop() error {
 	e.tunFile = nil
 	e.ovpnTun = nil
 	e.wgDevice = nil
+	e.protonDevice = nil
 	e.wgNet = nil
 	e.running = false
 	e.connecting = false
@@ -1034,13 +1037,16 @@ func (e *VpnEngine) Stop() error {
 	}
 
 	// Tear down heavier resources asynchronously so Stop() NEVER blocks the caller
-	if tunFile != nil || ovpnTun != nil || pendingDev != nil || wgDevice != nil {
+	if tunFile != nil || ovpnTun != nil || pendingDev != nil || protonDevice != nil || wgDevice != nil {
 		go func() {
 			if tunFile != nil {
 				_ = tunFile.Close()
 			}
 			if ovpnTun != nil {
 				_ = ovpnTun.Close()
+			}
+			if protonDevice != nil {
+				protonDevice.Close()
 			}
 			if pendingDev != nil && pendingDev != wgDevice {
 				pendingDev.Close()
@@ -1065,14 +1071,19 @@ func (e *VpnEngine) GetStats() EngineStats {
 	assignedIP := e.assignedIP
 	lastError := e.lastError
 	dev := e.wgDevice
+	protonDev := e.protonDevice
 	e.mu.Unlock()
 
 	rx := e.rxBytes.Load()
 	tx := e.txBytes.Load()
 
-	// For direct WireGuard mode, query exact counters via WireGuard UAPI outside e.mu
-	if running && mode == "wireguard" && dev != nil {
-		if ipc, err := dev.IpcGet(); err == nil {
+	// For WireGuard / Chain-WARP-Proton modes, query exact counters via WireGuard UAPI outside e.mu
+	statsDev := dev
+	if mode == "chain_warp_proton" && protonDev != nil {
+		statsDev = protonDev
+	}
+	if running && (mode == "wireguard" || mode == "chain_warp_proton") && statsDev != nil {
+		if ipc, err := statsDev.IpcGet(); err == nil {
 			for _, line := range strings.Split(ipc, "\n") {
 				if strings.HasPrefix(line, "rx_bytes=") {
 					if v, err := strconv.ParseInt(strings.TrimPrefix(line, "rx_bytes="), 10, 64); err == nil {

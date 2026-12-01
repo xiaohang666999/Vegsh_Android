@@ -1,9 +1,14 @@
 package com.vegsh.vpn.core
 
 import com.google.gson.Gson
+import com.vegsh.vpn.data.AttachProtonRequest
 import com.vegsh.vpn.data.ChainConnectRequest
 import com.vegsh.vpn.data.ChainConnectResponse
+import com.vegsh.vpn.data.ChainProtonRequest
+import com.vegsh.vpn.data.ChainProtonResponse
 import com.vegsh.vpn.data.EngineStats
+import com.vegsh.vpn.data.ProtonGuestRequest
+import com.vegsh.vpn.data.ProtonGuestResponse
 import com.vegsh.vpn.data.VpnGateFetchRequest
 import com.vegsh.vpn.data.VpnGateFetchResponse
 import com.vegsh.vpn.data.VpnGateTestProgress
@@ -11,6 +16,8 @@ import com.vegsh.vpn.data.VpnGateTestRequest
 import com.vegsh.vpn.data.WarpEndpoint
 import com.vegsh.vpn.data.WarpScanProgress
 import com.vegsh.vpn.data.WarpScanRequest
+import com.vegsh.vpn.data.WarpWebProxyRequest
+import com.vegsh.vpn.data.WarpWebProxyResponse
 import com.vegsh.vpn.data.WireGuardNativeConfig
 
 object NativeVpnCore {
@@ -44,6 +51,11 @@ object NativeVpnCore {
     external fun testVpnGate204(requestJson: String): String
     external fun getVpnGateTestProgress(): String
     external fun cancelVpnGateTest()
+    external fun registerOrRefreshProtonGuest(requestJson: String): String
+    external fun prepareChainWarpProton(requestJson: String): String
+    external fun attachTunToProton(tunFd: Int, requestJson: String): String
+    external fun startWarpWebProxy(requestJson: String): String
+    external fun stopWarpWebProxy()
 
     data class KeyPairResult(
         val privateKey: String = "",
@@ -157,6 +169,62 @@ object NativeVpnCore {
                 ?: VpnGateTestProgress()
         } catch (_: Throwable) {
             VpnGateTestProgress()
+        }
+    }
+
+    fun registerOrRefreshProtonGuestParsed(req: ProtonGuestRequest): ProtonGuestResponse {
+        if (!loaded) {
+            return ProtonGuestResponse(error = "内置 VPN 内核未加载")
+        }
+        return try {
+            val raw = registerOrRefreshProtonGuest(gson.toJson(req))
+            gson.fromJson(raw, ProtonGuestResponse::class.java)
+                ?: ProtonGuestResponse(error = "内核返回空响应")
+        } catch (t: Throwable) {
+            ProtonGuestResponse(error = t.message ?: "Proton 游客注册异常")
+        }
+    }
+
+    fun prepareChainWarpProtonParsed(req: ChainProtonRequest): ChainProtonResponse {
+        if (!loaded) {
+            return ChainProtonResponse(error = "内置 VPN 内核未加载")
+        }
+        return try {
+            val raw = prepareChainWarpProton(gson.toJson(req))
+            gson.fromJson(raw, ChainProtonResponse::class.java)
+                ?: ChainProtonResponse(error = "内核返回空响应")
+        } catch (t: Throwable) {
+            ChainProtonResponse(error = t.message ?: "Proton 链式连接异常")
+        }
+    }
+
+    fun attachTunToProtonResult(tunFd: Int, req: AttachProtonRequest): Result<Unit> {
+        if (!loaded) {
+            return Result.failure(IllegalStateException("内置 VPN 内核未加载"))
+        }
+        val res = attachTunToProton(tunFd, gson.toJson(req))
+        return if (res.isEmpty()) Result.success(Unit)
+        else Result.failure(IllegalStateException(res.removePrefix("ERROR:")))
+    }
+
+    fun startWarpWebProxyParsed(req: WarpWebProxyRequest): WarpWebProxyResponse {
+        if (!loaded) {
+            return WarpWebProxyResponse(ok = false, error = "内置 VPN 内核未加载")
+        }
+        return try {
+            val raw = startWarpWebProxy(gson.toJson(req))
+            gson.fromJson(raw, WarpWebProxyResponse::class.java)
+                ?: WarpWebProxyResponse(ok = false, error = "代理内核返回空响应")
+        } catch (t: Throwable) {
+            WarpWebProxyResponse(ok = false, error = t.message ?: "启动 WARP 网页代理异常")
+        }
+    }
+
+    fun stopWarpWebProxySafe() {
+        if (!loaded) return
+        try {
+            stopWarpWebProxy()
+        } catch (_: Throwable) {
         }
     }
 }
