@@ -34,6 +34,21 @@ type WireGuardConfig struct {
 	AddressV6     string `json:"addressV6"`     // e.g. 2606:4700:...
 	Reserved      []byte `json:"reserved"`      // 3 bytes from client_id
 	MTU           int    `json:"mtu"`           // default 1280
+	AwgEnabled    bool   `json:"awgEnabled,omitempty"`
+	AwgJc         int    `json:"awgJc,omitempty"`
+	AwgJmin       int    `json:"awgJmin,omitempty"`
+	AwgJmax       int    `json:"awgJmax,omitempty"`
+	AwgI1         string `json:"awgI1,omitempty"`
+}
+
+func (c WireGuardConfig) awgOptions() AwgOptions {
+	return AwgOptions{
+		Enabled: c.AwgEnabled,
+		Jc:      c.AwgJc,
+		Jmin:    c.AwgJmin,
+		Jmax:    c.AwgJmax,
+		I1:      c.AwgI1,
+	}
 }
 
 type EngineStats struct {
@@ -68,10 +83,12 @@ type VpnEngine struct {
 	cancel        context.CancelFunc
 	connectCancel context.CancelFunc
 
-	pendingDev  *device.Device
-	pendingConn net.Conn
+	pendingDev    *device.Device
+	pendingMasque *masqueSession
+	pendingConn   net.Conn
 
 	wgDevice     *device.Device
+	masqueSess   *masqueSession
 	protonDevice *device.Device
 	wgNet        *netstack.Net
 	ovpnTun      *tunnel.TUN
@@ -224,7 +241,7 @@ func (e *VpnEngine) StartWireGuard(tunFd int, cfg WireGuardConfig) error {
 		return errors.New(msg)
 	}
 
-	bind := NewReservedBind(conn.NewDefaultBind(), cfg.Reserved)
+	bind := NewWarpBind(conn.NewDefaultBind(), cfg.Reserved, cfg.awgOptions())
 	logger := device.NewLogger(device.LogLevelError, "(vegsh-wg) ")
 	dev := device.NewDevice(tunDev, bind, logger)
 
@@ -340,7 +357,7 @@ func (e *VpnEngine) PrepareChainWarpVpnGate(wgCfg WireGuardConfig, ovpnRaw strin
 		return "", errors.New(msg)
 	}
 
-	bind := NewReservedBind(conn.NewDefaultBind(), wgCfg.Reserved)
+	bind := NewWarpBind(conn.NewDefaultBind(), wgCfg.Reserved, wgCfg.awgOptions())
 	logger := device.NewLogger(device.LogLevelError, "(vegsh-chain-wg) ")
 	dev := device.NewDevice(netTun, bind, logger)
 
@@ -465,6 +482,8 @@ type ChainVpnGateCandidate struct {
 
 type ChainConnectRequest struct {
 	WarpConfig    WireGuardConfig         `json:"warpConfig"`
+	UseMasque     bool                    `json:"useMasque,omitempty"`
+	MasqueConfig  MasqueConfig            `json:"masqueConfig,omitempty"`
 	Candidates    []ChainVpnGateCandidate `json:"candidates"`
 	PingTimeoutMs int                     `json:"pingTimeoutMs"` // default 5000ms for Google 204
 }
@@ -504,28 +523,12 @@ func (e *VpnEngine) PrepareChainWarpVpnGateAuto(reqJSON string) string {
 
 	e.Stop()
 
-	uapi, err := buildWireGuardUAPI(req.WarpConfig)
-	if err != nil {
-		return marshalChainResp(ChainConnectResponse{Error: "WARP 配置无效: " + err.Error()})
-	}
-
-	localV4 := req.WarpConfig.AddressV4
-	if localV4 == "" {
-		localV4 = "172.16.0.2"
-	}
-	localAddrs := []netip.Addr{netip.MustParseAddr(localV4)}
-	if req.WarpConfig.AddressV6 != "" {
-		if a6, err := netip.ParseAddr(req.WarpConfig.AddressV6); err == nil {
-			localAddrs = append(localAddrs, a6)
+	hop1Endpoint := req.WarpConfig.Endpoint
+	if req.UseMasque {
+		hop1Endpoint = req.MasqueConfig.Endpoint
+		if hop1Endpoint == "" {
+			hop1Endpoint = net.JoinHostPort(masqueDefaultEndpointV4, "443")
 		}
-	}
-	dnsAddrs := []netip.Addr{
-		netip.MustParseAddr("1.1.1.1"),
-		netip.MustParseAddr("1.0.0.1"),
-	}
-	mtu := req.WarpConfig.MTU
-	if mtu <= 0 {
-		mtu = 1280
 	}
 
 	rootCtx, rootCancel := context.WithCancel(context.Background())
@@ -535,63 +538,127 @@ func (e *VpnEngine) PrepareChainWarpVpnGateAuto(reqJSON string) string {
 	myID := e.attemptID
 	e.connecting = true
 	e.mode = "chain_warp_vpngate"
-	e.endpoint = req.WarpConfig.Endpoint
-	e.phase = fmt.Sprintf("链式第1跳：正在建立 WARP 隧道 (%s)…", req.WarpConfig.Endpoint)
+	e.endpoint = hop1Endpoint
+	if req.UseMasque {
+		e.phase = fmt.Sprintf("链式第1跳：正在建立 WARP MASQUE 隧道 (%s)…", hop1Endpoint)
+	} else {
+		e.phase = fmt.Sprintf("链式第1跳：正在建立 WARP 隧道 (%s)…", hop1Endpoint)
+	}
 	e.lastError = ""
 	e.connectCancel = rootCancel
 	e.mu.Unlock()
 
-	cleanupPending := func(dev *device.Device) {
+	var dev *device.Device
+	var mSess *masqueSession
+	var tnet *netstack.Net
+
+	cleanupPending := func(_ *device.Device) {
 		rootCancel()
 		if dev != nil {
-			go dev.Close()
+			d := dev
+			go d.Close()
+		}
+		if mSess != nil {
+			ms := mSess
+			go ms.Close()
 		}
 		e.mu.Lock()
 		if e.attemptID == myID {
 			e.connecting = false
 			e.connectCancel = nil
 			e.pendingDev = nil
+			e.pendingMasque = nil
 			e.pendingConn = nil
 		}
 		e.mu.Unlock()
 	}
 
-	netTun, tnet, err := netstack.CreateNetTUN(localAddrs, dnsAddrs, mtu)
-	if err != nil {
-		cleanupPending(nil)
-		msg := "创建 WARP 网络栈失败: " + err.Error()
-		e.setFailed(myID, msg)
-		return marshalChainResp(ChainConnectResponse{Error: msg})
-	}
-
-	bind := NewReservedBind(conn.NewDefaultBind(), req.WarpConfig.Reserved)
-	logger := device.NewLogger(device.LogLevelError, "(vegsh-chain-wg) ")
-	dev := device.NewDevice(netTun, bind, logger)
-
-	e.mu.Lock()
-	if e.attemptID != myID {
+	if req.UseMasque {
+		dialCtx, dialCancel := context.WithTimeout(rootCtx, 14*time.Second)
+		ms, netObj, merr := startMasqueNetstack(dialCtx, req.MasqueConfig)
+		dialCancel()
+		if merr != nil {
+			cleanupPending(nil)
+			if e.isAborted(myID) {
+				return marshalChainResp(ChainConnectResponse{Error: "连接已取消"})
+			}
+			msg := "第1跳 MASQUE 建链失败: " + merr.Error()
+			e.setFailed(myID, msg)
+			return marshalChainResp(ChainConnectResponse{Error: msg})
+		}
+		mSess = ms
+		tnet = netObj
+		e.mu.Lock()
+		if e.attemptID != myID {
+			e.mu.Unlock()
+			cleanupPending(nil)
+			return marshalChainResp(ChainConnectResponse{Error: "连接已取消"})
+		}
+		e.pendingMasque = mSess
 		e.mu.Unlock()
-		cleanupPending(dev)
-		return marshalChainResp(ChainConnectResponse{Error: "连接已取消"})
-	}
-	e.pendingDev = dev
-	e.mu.Unlock()
+	} else {
+		uapi, err := buildWireGuardUAPI(req.WarpConfig)
+		if err != nil {
+			cleanupPending(nil)
+			return marshalChainResp(ChainConnectResponse{Error: "WARP 配置无效: " + err.Error()})
+		}
+		localV4 := req.WarpConfig.AddressV4
+		if localV4 == "" {
+			localV4 = "172.16.0.2"
+		}
+		localAddrs := []netip.Addr{netip.MustParseAddr(localV4)}
+		if req.WarpConfig.AddressV6 != "" {
+			if a6, err := netip.ParseAddr(req.WarpConfig.AddressV6); err == nil {
+				localAddrs = append(localAddrs, a6)
+			}
+		}
+		dnsAddrs := []netip.Addr{
+			netip.MustParseAddr("1.1.1.1"),
+			netip.MustParseAddr("1.0.0.1"),
+		}
+		mtu := req.WarpConfig.MTU
+		if mtu <= 0 {
+			mtu = 1280
+		}
 
-	if err := dev.IpcSet(uapi); err != nil {
-		cleanupPending(dev)
-		msg := "WARP IPC 初始化失败: " + err.Error()
-		e.setFailed(myID, msg)
-		return marshalChainResp(ChainConnectResponse{Error: msg})
-	}
-	if err := dev.Up(); err != nil {
-		cleanupPending(dev)
-		msg := "WARP 隧道启动失败: " + err.Error()
-		e.setFailed(myID, msg)
-		return marshalChainResp(ChainConnectResponse{Error: msg})
+		netTun, netObj, err := netstack.CreateNetTUN(localAddrs, dnsAddrs, mtu)
+		if err != nil {
+			cleanupPending(nil)
+			msg := "创建 WARP 网络栈失败: " + err.Error()
+			e.setFailed(myID, msg)
+			return marshalChainResp(ChainConnectResponse{Error: msg})
+		}
+		tnet = netObj
+
+		bind := NewWarpBind(conn.NewDefaultBind(), req.WarpConfig.Reserved, req.WarpConfig.awgOptions())
+		logger := device.NewLogger(device.LogLevelError, "(vegsh-chain-wg) ")
+		dev = device.NewDevice(netTun, bind, logger)
+
+		e.mu.Lock()
+		if e.attemptID != myID {
+			e.mu.Unlock()
+			cleanupPending(dev)
+			return marshalChainResp(ChainConnectResponse{Error: "连接已取消"})
+		}
+		e.pendingDev = dev
+		e.mu.Unlock()
+
+		if err := dev.IpcSet(uapi); err != nil {
+			cleanupPending(dev)
+			msg := "WARP IPC 初始化失败: " + err.Error()
+			e.setFailed(myID, msg)
+			return marshalChainResp(ChainConnectResponse{Error: msg})
+		}
+		if err := dev.Up(); err != nil {
+			cleanupPending(dev)
+			msg := "WARP 隧道启动失败: " + err.Error()
+			e.setFailed(myID, msg)
+			return marshalChainResp(ChainConnectResponse{Error: msg})
+		}
 	}
 
 	// Phase 1: Verify WARP Hop-1 is alive (5s fast check)
-	e.setPhase(myID, fmt.Sprintf("链式第1跳：验证 WARP 连通性 (%s)…", req.WarpConfig.Endpoint))
+	e.setPhase(myID, fmt.Sprintf("链式第1跳：验证 WARP 连通性 (%s)…", hop1Endpoint))
 	probeCtx, probeCancel := context.WithTimeout(rootCtx, 5*time.Second)
 	probeConn, probeErr := tnet.DialContext(probeCtx, "tcp", "1.1.1.1:80")
 	probeCancel()
@@ -601,7 +668,7 @@ func (e *VpnEngine) PrepareChainWarpVpnGateAuto(reqJSON string) string {
 			return marshalChainResp(ChainConnectResponse{Error: "连接已取消"})
 		}
 		cleanupPending(dev)
-		msg := fmt.Sprintf("第1跳 WARP 节点 (%s) 无法建立隧道，请在 WARP 节点页重新扫描或切换节点", req.WarpConfig.Endpoint)
+		msg := fmt.Sprintf("第1跳 WARP 节点 (%s) 无法建立隧道，请检查网络或切换节点", hop1Endpoint)
 		e.setFailed(myID, msg)
 		return marshalChainResp(ChainConnectResponse{Error: msg})
 	}
@@ -712,22 +779,29 @@ func (e *VpnEngine) PrepareChainWarpVpnGateAuto(reqJSON string) string {
 			rootCancel()
 			go func() {
 				_ = ovpnTun.Close()
-				dev.Close()
+				if dev != nil {
+					dev.Close()
+				}
+				if mSess != nil {
+					mSess.Close()
+				}
 			}()
 			return marshalChainResp(ChainConnectResponse{Error: "连接已取消", TriedCount: idx + 1})
 		}
 		e.wgDevice = dev
+		e.masqueSess = mSess
 		e.wgNet = tnet
 		e.ovpnTun = ovpnTun
 		e.cancel = rootCancel
 		e.connectCancel = nil
 		e.pendingDev = nil
+		e.pendingMasque = nil
 		e.pendingConn = nil
 		e.running = true
 		e.connecting = false
 		e.mode = "chain_warp_vpngate"
 		e.phase = ""
-		e.endpoint = req.WarpConfig.Endpoint
+		e.endpoint = hop1Endpoint
 		e.exitNode = epStr
 		e.assignedIP = assigned
 		e.lastError = ""
@@ -948,10 +1022,12 @@ func (e *VpnEngine) handleTunnelDrop(myID uint64, reason string) {
 	tunFile := e.tunFile
 	ovpnTun := e.ovpnTun
 	wgDevice := e.wgDevice
+	masqueSess := e.masqueSess
 	e.cancel = nil
 	e.tunFile = nil
 	e.ovpnTun = nil
 	e.wgDevice = nil
+	e.masqueSess = nil
 	e.wgNet = nil
 	e.mu.Unlock()
 
@@ -967,6 +1043,9 @@ func (e *VpnEngine) handleTunnelDrop(myID uint64, reason string) {
 		}
 		if wgDevice != nil {
 			wgDevice.Close()
+		}
+		if masqueSess != nil {
+			masqueSess.Close()
 		}
 	}()
 }
@@ -1000,18 +1079,22 @@ func (e *VpnEngine) Stop() error {
 	cancel := e.cancel
 	pendingConn := e.pendingConn
 	pendingDev := e.pendingDev
+	pendingMasque := e.pendingMasque
 	tunFile := e.tunFile
 	ovpnTun := e.ovpnTun
 	wgDevice := e.wgDevice
+	masqueSess := e.masqueSess
 	protonDevice := e.protonDevice
 
 	e.connectCancel = nil
 	e.cancel = nil
 	e.pendingConn = nil
 	e.pendingDev = nil
+	e.pendingMasque = nil
 	e.tunFile = nil
 	e.ovpnTun = nil
 	e.wgDevice = nil
+	e.masqueSess = nil
 	e.protonDevice = nil
 	e.wgNet = nil
 	e.running = false
@@ -1023,8 +1106,9 @@ func (e *VpnEngine) Stop() error {
 	e.assignedIP = ""
 	e.mu.Unlock()
 
-	// Cancel any in-flight handshake or scan immediately
+	// Cancel any in-flight handshake, probe, or scan immediately
 	CancelWarpScan()
+	CancelWarpGoogleProbe()
 	if connectCancel != nil {
 		connectCancel()
 	}
@@ -1037,7 +1121,7 @@ func (e *VpnEngine) Stop() error {
 	}
 
 	// Tear down heavier resources asynchronously so Stop() NEVER blocks the caller
-	if tunFile != nil || ovpnTun != nil || pendingDev != nil || protonDevice != nil || wgDevice != nil {
+	if tunFile != nil || ovpnTun != nil || pendingDev != nil || pendingMasque != nil || protonDevice != nil || wgDevice != nil || masqueSess != nil {
 		go func() {
 			if tunFile != nil {
 				_ = tunFile.Close()
@@ -1053,6 +1137,12 @@ func (e *VpnEngine) Stop() error {
 			}
 			if wgDevice != nil {
 				wgDevice.Close()
+			}
+			if pendingMasque != nil && pendingMasque != masqueSess {
+				pendingMasque.Close()
+			}
+			if masqueSess != nil {
+				masqueSess.Close()
 			}
 		}()
 	}

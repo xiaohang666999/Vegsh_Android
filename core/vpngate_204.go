@@ -351,7 +351,7 @@ func RunVpnGate204Tests(reqJSON string) string {
 			vgTestMu.Unlock()
 			return GetVpnGateTestProgressJSON()
 		}
-		bind := NewReservedBind(conn.NewDefaultBind(), req.WarpConfig.Reserved)
+		bind := NewWarpBind(conn.NewDefaultBind(), req.WarpConfig.Reserved, req.WarpConfig.awgOptions())
 		dev := device.NewDevice(netTun, bind, device.NewLogger(device.LogLevelSilent, ""))
 		if err := dev.IpcSet(uapi); err != nil {
 			dev.Close()
@@ -519,4 +519,132 @@ func testSingleVpnGate204(
 		return -1, err.Error()
 	}
 	return rttMs, ""
+}
+
+// =========================================================================
+// Single WARP Node Google 204 Connectivity Probe (for auto-failover connect)
+// =========================================================================
+
+type WarpGoogleProbeRequest struct {
+	WarpConfig WireGuardConfig `json:"warpConfig"`
+	TimeoutMs  int             `json:"timeoutMs"`
+}
+
+type WarpGoogleProbeResponse struct {
+	OK    bool   `json:"ok"`
+	RttMs int64  `json:"rttMs"`
+	Error string `json:"error,omitempty"`
+}
+
+var warpProbeMu sync.Mutex
+var warpProbeCancel context.CancelFunc
+
+func CancelWarpGoogleProbe() {
+	warpProbeMu.Lock()
+	cancel := warpProbeCancel
+	warpProbeCancel = nil
+	warpProbeMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+// ProbeWarpGoogle204 brings up a temporary userspace WARP netstack for one endpoint,
+// executes a real HTTPS GET https://www.google.com/generate_204 inside the tunnel,
+// and synchronously tears down the temporary WireGuard device before returning so
+// the caller can immediately attach the real TUN (or fail over to the next node).
+func ProbeWarpGoogle204(reqJSON string) string {
+	var req WarpGoogleProbeRequest
+	if err := json.Unmarshal([]byte(reqJSON), &req); err != nil {
+		b, _ := json.Marshal(WarpGoogleProbeResponse{OK: false, RttMs: -1, Error: "invalid probe request: " + err.Error()})
+		return string(b)
+	}
+	if req.WarpConfig.PrivateKey == "" || req.WarpConfig.Endpoint == "" {
+		b, _ := json.Marshal(WarpGoogleProbeResponse{OK: false, RttMs: -1, Error: "missing WARP config"})
+		return string(b)
+	}
+	if req.TimeoutMs <= 0 {
+		req.TimeoutMs = 5000
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(req.TimeoutMs)*time.Millisecond)
+	warpProbeMu.Lock()
+	if warpProbeCancel != nil {
+		warpProbeCancel()
+	}
+	warpProbeCancel = cancel
+	warpProbeMu.Unlock()
+
+	defer func() {
+		cancel()
+		warpProbeMu.Lock()
+		warpProbeCancel = nil
+		warpProbeMu.Unlock()
+	}()
+
+	cfg := req.WarpConfig
+	if cfg.MTU <= 0 || cfg.MTU > 1280 {
+		cfg.MTU = 1280
+	}
+
+	dev, tnet, err := startTempWarpNetstack(ctx, cfg)
+	if err != nil {
+		b, _ := json.Marshal(WarpGoogleProbeResponse{OK: false, RttMs: -1, Error: "WARP 握手初始化失败: " + err.Error()})
+		return string(b)
+	}
+	// Close synchronously before returning so real StartWireGuard never collides on the same key
+	defer dev.Close()
+
+	resolver := makeNetstackDNSResolver(tnet)
+	targetIP := resolveGstaticIPv4(ctx, resolver)
+
+	start := time.Now()
+	rawConn, err := tnet.DialContext(ctx, "tcp", net.JoinHostPort(targetIP, "443"))
+	if err != nil {
+		b, _ := json.Marshal(WarpGoogleProbeResponse{OK: false, RttMs: -1, Error: "无法连接 Google: " + err.Error()})
+		return string(b)
+	}
+	defer rawConn.Close()
+
+	if dl, ok := ctx.Deadline(); ok {
+		_ = rawConn.SetDeadline(dl)
+	} else {
+		_ = rawConn.SetDeadline(time.Now().Add(4 * time.Second))
+	}
+
+	tlsConn := tls.Client(rawConn, &tls.Config{
+		ServerName:         "www.google.com",
+		InsecureSkipVerify: true, // Safe across Android 14+ APEX CA store quirks inside Go CGO
+		MinVersion:         tls.VersionTLS12,
+	})
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
+		b, _ := json.Marshal(WarpGoogleProbeResponse{OK: false, RttMs: -1, Error: "Google TLS 握手失败: " + err.Error()})
+		return string(b)
+	}
+	defer tlsConn.Close()
+
+	reqStr := "GET /generate_204 HTTP/1.1\r\nHost: www.google.com\r\nUser-Agent: Mozilla/5.0\r\nConnection: close\r\n\r\n"
+	if _, err := tlsConn.Write([]byte(reqStr)); err != nil {
+		b, _ := json.Marshal(WarpGoogleProbeResponse{OK: false, RttMs: -1, Error: "发送 Google 请求失败: " + err.Error()})
+		return string(b)
+	}
+
+	br := bufio.NewReader(tlsConn)
+	statusLine, err := br.ReadString('\n')
+	if err != nil {
+		b, _ := json.Marshal(WarpGoogleProbeResponse{OK: false, RttMs: -1, Error: "读取 Google 响应失败: " + err.Error()})
+		return string(b)
+	}
+	statusLine = strings.TrimSpace(statusLine)
+	if !strings.Contains(statusLine, "204") && !strings.Contains(statusLine, "200") {
+		b, _ := json.Marshal(WarpGoogleProbeResponse{OK: false, RttMs: -1, Error: "Google 返回异常状态: " + statusLine})
+		return string(b)
+	}
+
+	rttMs := time.Since(start).Milliseconds()
+	if rttMs <= 0 {
+		rttMs = 1
+	}
+	b, _ := json.Marshal(WarpGoogleProbeResponse{OK: true, RttMs: rttMs})
+	return string(b)
 }

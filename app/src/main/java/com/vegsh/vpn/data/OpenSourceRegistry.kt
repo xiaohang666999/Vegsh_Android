@@ -3,10 +3,16 @@ package com.vegsh.vpn.data
 object OpenSourceRegistry {
     val items: List<OpenSourceItem> = listOf(
         OpenSourceItem(
-            name = "wireguard-go",
-            role = "内置 WireGuard 用户态 VPN 核心（默认隧道协议与链式代理第 1 跳）",
+            name = "wireguard-go & AmneziaWG (AWG)",
+            role = "内置 WireGuard / AmneziaWG（CPS 协议特征伪装 + 握手垃圾包混淆）用户态 VPN 核心",
             license = "MIT License",
             url = "https://git.zx2c4.com/wireguard-go"
+        ),
+        OpenSourceItem(
+            name = "quic-go & connect-ip-go (MASQUE / RFC 9484)",
+            role = "内置 Cloudflare WARP MASQUE（HTTP/3 QUIC 与 HTTP/2 TCP CONNECT-IP）传输协议实现",
+            license = "MIT License",
+            url = "https://github.com/quic-go/quic-go"
         ),
         OpenSourceItem(
             name = "ooni/minivpn",

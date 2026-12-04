@@ -13,6 +13,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.vegsh.vpn.BuildConfig
 import com.vegsh.vpn.R
+import com.vegsh.vpn.data.MasqueAccount
 import com.vegsh.vpn.data.PrefsStore
 import com.vegsh.vpn.data.ProtonGuestAccount
 import com.vegsh.vpn.data.ProtonHumanVerificationException
@@ -22,6 +23,7 @@ import com.vegsh.vpn.data.ProxyMode
 import com.vegsh.vpn.data.UpdateChecker
 import com.vegsh.vpn.data.WarpAccount
 import com.vegsh.vpn.data.WarpRepository
+import com.vegsh.vpn.data.WarpTransportProtocol
 import com.vegsh.vpn.data.WireGuardNativeConfig
 import com.vegsh.vpn.databinding.FragmentHomeBinding
 import com.vegsh.vpn.vpn.ConnectionState
@@ -60,8 +62,9 @@ class HomeFragment : Fragment() {
         warpRepo = WarpRepository(store)
         protonRepo = ProtonRepository(store)
 
+        setupProtocolSelector()
         setupModeSelector()
-        refreshAccountCard(store.getWarpAccount())
+        refreshAccountCard()
         refreshProtonCard(store.getProtonAccount(), store.getCachedProtonServers(), store.getSelectedProtonServer())
         refreshTopologyAndPerApp()
 
@@ -90,8 +93,7 @@ class HomeFragment : Fragment() {
         }
 
         binding.tvHomeRepoLink.text = UpdateChecker.GITHUB_REPO_URL
-        binding.tvHomeVersionInfo.text =
-            "当前版本：v${BuildConfig.VERSION_NAME} · 点击上方链接访问 GitHub 开源仓库"
+        binding.tvHomeVersionInfo.text = "当前版本：v${BuildConfig.VERSION_NAME}"
         binding.tvHomeRepoLink.setOnClickListener {
             UpdateChecker.openUrl(requireContext(), UpdateChecker.GITHUB_REPO_URL)
         }
@@ -110,9 +112,50 @@ class HomeFragment : Fragment() {
 
     override fun onResume() {
         super.onResume()
-        refreshAccountCard(store.getWarpAccount())
+        syncProtocolToggle(store.getWarpProtocol())
+        refreshAccountCard()
         refreshProtonCard(store.getProtonAccount(), store.getCachedProtonServers(), store.getSelectedProtonServer())
         refreshTopologyAndPerApp()
+    }
+
+    private fun setupProtocolSelector() {
+        syncProtocolToggle(store.getWarpProtocol())
+
+        binding.toggleWarpProtocol.addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (!isChecked) return@addOnButtonCheckedListener
+            val proto = when (checkedId) {
+                R.id.btnProtoAwg -> WarpTransportProtocol.AWG
+                R.id.btnProtoMasque -> WarpTransportProtocol.MASQUE
+                else -> WarpTransportProtocol.WIREGUARD
+            }
+            if (store.getWarpProtocol() != proto) {
+                store.setWarpProtocol(proto)
+            }
+            refreshAccountCard()
+            refreshTopologyAndPerApp()
+            if (VpnRuntimeState.snapshot.value.state == ConnectionState.DISCONNECTED) {
+                binding.tvStatusText.text = disconnectedStatusText()
+            }
+        }
+    }
+
+    private fun syncProtocolToggle(protocol: WarpTransportProtocol) {
+        val targetId = when (protocol) {
+            WarpTransportProtocol.AWG -> R.id.btnProtoAwg
+            WarpTransportProtocol.MASQUE -> R.id.btnProtoMasque
+            WarpTransportProtocol.WIREGUARD -> R.id.btnProtoWireGuard
+        }
+        if (binding.toggleWarpProtocol.checkedButtonId != targetId) {
+            binding.toggleWarpProtocol.check(targetId)
+        }
+    }
+
+    private fun disconnectedStatusText(): String {
+        return when (store.getWarpProtocol()) {
+            WarpTransportProtocol.AWG -> "未连接 · AWG 协议"
+            WarpTransportProtocol.MASQUE -> "未连接 · MASQUE 协议"
+            WarpTransportProtocol.WIREGUARD -> "未连接 · WireGuard 协议"
+        }
     }
 
     private fun setupModeSelector() {
@@ -143,18 +186,30 @@ class HomeFragment : Fragment() {
     }
 
     private fun registerWarpAccount() {
+        val proto = store.getWarpProtocol()
         binding.btnRegisterWarp.isEnabled = false
         binding.btnRegisterWarp.text = "注册中…"
         viewLifecycleOwner.lifecycleScope.launch {
-            val res = warpRepo.registerAccount()
-            if (_binding == null) return@launch
-            binding.btnRegisterWarp.isEnabled = true
-            binding.btnRegisterWarp.text = "重新注册"
-            res.onSuccess { acc ->
-                refreshAccountCard(acc)
-                Toast.makeText(requireContext(), "Cloudflare WARP 官方账号注册成功", Toast.LENGTH_SHORT).show()
-            }.onFailure { err ->
-                Toast.makeText(requireContext(), "注册失败: ${err.message}", Toast.LENGTH_LONG).show()
+            if (proto == WarpTransportProtocol.MASQUE) {
+                val res = warpRepo.registerMasqueAccount()
+                if (_binding == null) return@launch
+                binding.btnRegisterWarp.isEnabled = true
+                refreshAccountCard()
+                res.onSuccess {
+                    Toast.makeText(requireContext(), "WARP MASQUE 账号注册成功", Toast.LENGTH_SHORT).show()
+                }.onFailure { err ->
+                    Toast.makeText(requireContext(), "MASQUE 注册失败: ${err.message}", Toast.LENGTH_LONG).show()
+                }
+            } else {
+                val res = warpRepo.registerAccount()
+                if (_binding == null) return@launch
+                binding.btnRegisterWarp.isEnabled = true
+                refreshAccountCard()
+                res.onSuccess {
+                    Toast.makeText(requireContext(), "Cloudflare WARP 官方账号注册成功", Toast.LENGTH_SHORT).show()
+                }.onFailure { err ->
+                    Toast.makeText(requireContext(), "注册失败: ${err.message}", Toast.LENGTH_LONG).show()
+                }
             }
         }
     }
@@ -276,10 +331,33 @@ class HomeFragment : Fragment() {
         dialog.show(childFragmentManager, ProtonVerifyDialogFragment.TAG)
     }
 
-    private fun refreshAccountCard(account: WarpAccount?) {
+    private fun refreshAccountCard() {
+        val proto = store.getWarpProtocol()
+        if (proto == WarpTransportProtocol.MASQUE) {
+            binding.tvWarpAccountTitle.text = "Cloudflare WARP MASQUE 账号"
+            val account: MasqueAccount? = store.getMasqueAccount()
+            if (account == null || !account.isValid) {
+                binding.btnRegisterWarp.text = "官方接口注册"
+                binding.tvWarpAccountInfo.text = "尚未注册 MASQUE 账号"
+                return
+            }
+            binding.btnRegisterWarp.text = "重新注册"
+            binding.tvWarpAccountInfo.text = buildString {
+                appendLine("设备 ID: ${account.deviceId}")
+                appendLine("内网 IPv4: ${account.addressV4}")
+                if (account.addressV6.isNotBlank()) {
+                    appendLine("内网 IPv6: ${account.addressV6}")
+                }
+                append("端点: ${account.primaryEndpoint}")
+            }
+            return
+        }
+
+        binding.tvWarpAccountTitle.text = "Cloudflare WARP 官方账号"
+        val account: WarpAccount? = store.getWarpAccount()
         if (account == null || !account.isValid) {
             binding.btnRegisterWarp.text = "官方接口注册"
-            binding.tvWarpAccountInfo.text = "尚未注册 WARP 账号，点击上方按钮通过 Cloudflare 官方接口注册（连接时也会自动注册）。"
+            binding.tvWarpAccountInfo.text = "尚未注册 WARP 账号"
             return
         }
         binding.btnRegisterWarp.text = "重新注册"
@@ -328,41 +406,53 @@ class HomeFragment : Fragment() {
 
     private fun refreshTopologyAndPerApp() {
         val mode = store.getProxyMode()
-        val autoLowest = store.isAutoLowestWarp()
-        val warpNodes = store.getWarpNodes()
-        val bestWarp = if (autoLowest) {
-            warpNodes.minByOrNull { it.rttMs }
+        val proto = store.getWarpProtocol()
+        val protoLabel = proto.label
+
+        binding.rbWarpDirect.text = "WARP 直连（$protoLabel）"
+        binding.rbChainWarpVpnGate.text = "链式代理（WARP $protoLabel → VPNGate OpenVPN）"
+        binding.rbChainWarpProton.text = "链式代理（WARP $protoLabel → Proton VPN）"
+
+        val warpDesc = if (proto == WarpTransportProtocol.MASQUE) {
+            store.getMasqueAccount()?.primaryEndpoint ?: "162.159.198.1:443"
         } else {
-            store.getManualWarpNode() ?: warpNodes.minByOrNull { it.rttMs }
-        }
-        val warpDesc = when {
-            bestWarp != null -> {
-                val region = bestWarp.regionDisplay.takeIf { it.isNotBlank() }?.let { "$it · " }.orEmpty()
-                "${bestWarp.address} ($region${bestWarp.rttMs}ms${if (autoLowest) " · 自动最低延迟" else ""})"
+            val autoLowest = store.isAutoLowestWarp()
+            val warpNodes = store.getWarpNodes()
+            val bestWarp = if (autoLowest) {
+                warpNodes.minByOrNull { it.rttMs }
+            } else {
+                store.getManualWarpNode() ?: warpNodes.minByOrNull { it.rttMs }
             }
-            else -> "连接时自动扫描最低延迟节点 (含 8.x)"
+            when {
+                bestWarp != null -> {
+                    val region = bestWarp.regionDisplay.takeIf { it.isNotBlank() }?.let { "$it · " }.orEmpty()
+                    "${bestWarp.address} ($region${bestWarp.rttMs}ms${if (autoLowest) " · 自动最低延迟" else ""})"
+                }
+                else -> "自动扫描最低延迟节点"
+            }
         }
+
         val vgNode = store.getSelectedVpnGateNode()
         val vgDesc = vgNode?.let {
             "${it.ispLabel.ifBlank { it.countryLong }} (${it.displayEndpoint})"
-        } ?: "未选择（请前往 VPNGate 页选择）"
+        } ?: "未选择"
 
         val protonNode = store.getSelectedProtonServer()
         val protonDesc = protonNode?.let {
             "${it.name} · ${ProtonRepository.countryDisplayName(it.exitCountry)} (${it.displayEndpoint})"
-        } ?: "连接时自动注册游客并挑选免费节点"
+        } ?: "自动选择免费节点"
 
         binding.tvProtocolBadge.text = when (mode) {
-            ProxyMode.WARP_DIRECT -> "默认协议 · WireGuard"
-            ProxyMode.CHAIN_WARP_VPNGATE -> "链式协议 · WireGuard → OpenVPN"
-            ProxyMode.CHAIN_WARP_PROTON -> "链式协议 · WireGuard → Proton WG"
+            ProxyMode.WARP_DIRECT -> "当前协议 · $protoLabel"
+            ProxyMode.CHAIN_WARP_VPNGATE -> "链式协议 · $protoLabel → OpenVPN"
+            ProxyMode.CHAIN_WARP_PROTON -> "链式协议 · $protoLabel → Proton WG"
             ProxyMode.VPNGATE_DIRECT -> "隧道协议 · OpenVPN"
         }
 
         binding.tvRouteTopology.text = when (mode) {
-            ProxyMode.WARP_DIRECT -> "路由链路：本机 → WARP [$warpDesc] (WireGuard)"
-            ProxyMode.CHAIN_WARP_VPNGATE -> "链式路由：本机 → WARP [$warpDesc] → VPNGate [$vgDesc]"
-            ProxyMode.CHAIN_WARP_PROTON -> "链式路由：本机 → WARP [$warpDesc] → Proton [$protonDesc]"
+            ProxyMode.WARP_DIRECT -> "路由链路：本机 → WARP [$warpDesc] ($protoLabel)"
+            ProxyMode.CHAIN_WARP_VPNGATE -> "链式路由：本机 → WARP [$warpDesc] ($protoLabel) → VPNGate [$vgDesc]"
+            ProxyMode.CHAIN_WARP_PROTON -> "链式路由：本机 → WARP [$warpDesc] ($protoLabel) → Proton [$protonDesc]"
             ProxyMode.VPNGATE_DIRECT -> "直连路由：本机 → VPNGate [$vgDesc] (OpenVPN)"
         }
     }
@@ -376,7 +466,7 @@ class HomeFragment : Fragment() {
         when (snap.state) {
             ConnectionState.CONNECTED -> {
                 if (stateOrExitChanged) {
-                    refreshAccountCard(store.getWarpAccount())
+                    refreshAccountCard()
                     refreshProtonCard(store.getProtonAccount(), store.getCachedProtonServers(), store.getSelectedProtonServer())
                     refreshTopologyAndPerApp()
                 }
@@ -411,7 +501,7 @@ class HomeFragment : Fragment() {
             ConnectionState.DISCONNECTED -> {
                 binding.tvConnectLabel.text = "点击连接"
                 binding.ivPowerIcon.setColorFilter(ContextCompat.getColor(ctx, R.color.text_secondary))
-                binding.tvStatusText.text = "未连接 · 默认 WireGuard 协议，自动选择最低延迟 WARP 节点"
+                binding.tvStatusText.text = disconnectedStatusText()
                 binding.tvErrorBanner.visibility = View.GONE
             }
         }

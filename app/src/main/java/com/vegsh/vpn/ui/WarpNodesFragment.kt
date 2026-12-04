@@ -7,17 +7,19 @@ import android.view.ViewGroup
 import android.widget.Toast
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.Fragment
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.vegsh.vpn.R
 import com.vegsh.vpn.data.PrefsStore
 import com.vegsh.vpn.data.WarpEndpoint
 import com.vegsh.vpn.data.WarpRepository
-import com.vegsh.vpn.data.WarpScanProgress
+import com.vegsh.vpn.data.WarpScanCoordinator
+import com.vegsh.vpn.data.WarpScanUiState
 import com.vegsh.vpn.databinding.FragmentWarpNodesBinding
 import com.vegsh.vpn.databinding.ItemWarpNodeBinding
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 class WarpNodesFragment : Fragment() {
@@ -28,8 +30,9 @@ class WarpNodesFragment : Fragment() {
     private lateinit var store: PrefsStore
     private lateinit var warpRepo: WarpRepository
     private lateinit var adapter: WarpNodeAdapter
-    private var scanJob: Job? = null
+    private lateinit var layoutManager: LinearLayoutManager
     private var selectedScope: String = "all"
+    private var hasRestoredScroll: Boolean = false
 
     override fun onCreateView(
         inflater: LayoutInflater,
@@ -44,6 +47,7 @@ class WarpNodesFragment : Fragment() {
         super.onViewCreated(view, savedInstanceState)
         store = PrefsStore(requireContext())
         warpRepo = WarpRepository(store)
+        WarpScanCoordinator.ensureLoaded(store)
 
         binding.swAutoLowest.isChecked = store.isAutoLowestWarp()
         binding.swAutoLowest.setOnCheckedChangeListener { _, checked ->
@@ -51,6 +55,14 @@ class WarpNodesFragment : Fragment() {
             adapter.refreshSelection(checked, store.getManualWarpNode())
         }
 
+        selectedScope = store.getWarpScanScope()
+        val initialChipId = when (selectedScope) {
+            "only_8x" -> R.id.chipScope8x
+            "ipv6" -> R.id.chipScopeIpv6
+            "dual" -> R.id.chipScopeDual
+            else -> R.id.chipScopeAll
+        }
+        binding.chipGroupScope.check(initialChipId)
         binding.chipGroupScope.setOnCheckedStateChangeListener { _, checkedIds ->
             selectedScope = when {
                 checkedIds.contains(R.id.chipScope8x) -> "only_8x"
@@ -58,6 +70,7 @@ class WarpNodesFragment : Fragment() {
                 checkedIds.contains(R.id.chipScopeDual) -> "dual"
                 else -> "all"
             }
+            store.setWarpScanScope(selectedScope)
         }
 
         adapter = WarpNodeAdapter(
@@ -75,69 +88,55 @@ class WarpNodesFragment : Fragment() {
             }
         )
 
-        binding.rvWarpNodes.layoutManager = LinearLayoutManager(requireContext())
+        layoutManager = LinearLayoutManager(requireContext())
+        binding.rvWarpNodes.layoutManager = layoutManager
         binding.rvWarpNodes.adapter = adapter
 
-        val cached = store.getWarpNodes()
-        adapter.submitList(cached, store.isAutoLowestWarp(), store.getManualWarpNode())
-        if (cached.isNotEmpty()) {
-            val count8x = cached.count { it.is8x }
-            binding.tvScanSummary.text =
-                "已缓存 ${cached.size} 个唯一 IP 节点（其中 8.x 节点 $count8x 个）· 最低延迟 ${cached.first().rttMs} ms"
-        }
+        // Immediately render current preserved state & restore scroll position before returning to screen
+        hasRestoredScroll = false
+        renderState(WarpScanCoordinator.state.value)
 
-        binding.btnQuickScan.setOnClickListener { startScan(fullScan = false) }
-        binding.btnFullScan.setOnClickListener { startScan(fullScan = true) }
-        binding.btnStopScan.setOnClickListener {
-            warpRepo.cancelScan()
-            scanJob?.cancel()
-            setScanningUi(false)
-        }
-    }
-
-    private fun startScan(fullScan: Boolean) {
-        scanJob?.cancel()
-        setScanningUi(true)
-        val scopeLabel = when (selectedScope) {
-            "only_8x" -> "8.x 专属网段 (8 个 /24)"
-            "ipv6" -> "IPv6 WARP (2606:4700:d0/d1::)"
-            "dual" -> "双栈 IPv4 (14 网段含 8.x) + IPv6 WARP"
-            else -> "全部 14 个活跃 IPv4 网段 (含 8.x)"
-        }
-        binding.tvScanSummary.text =
-            if (fullScan) "正在全量扫描 $scopeLabel…" else "正在随机抽样刷新扫描 $scopeLabel…"
-
-        scanJob = viewLifecycleOwner.lifecycleScope.launch {
-            val result = warpRepo.scanEndpoints(fullScan = fullScan, scope = selectedScope) { progress ->
-                view?.post { updateScanProgress(progress) }
-            }
-            setScanningUi(false)
-            result.onSuccess { list ->
-                adapter.submitList(list, store.isAutoLowestWarp(), store.getManualWarpNode())
-                binding.tvScanSummary.text = if (list.isEmpty()) {
-                    "未扫描到可连通 WARP 节点，请检查当前网络是否屏蔽 UDP 或切换 Wi-Fi/移动数据重试"
-                } else {
-                    val count8x = list.count { it.is8x }
-                    "扫描完成：发现 ${list.size} 个唯一 IP 可用节点（8.x 节点 $count8x 个）· 最低延迟 ${list.first().rttMs} ms"
+        viewLifecycleOwner.lifecycleScope.launch {
+            viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                WarpScanCoordinator.state.collect { uiState ->
+                    renderState(uiState)
                 }
-            }.onFailure { err ->
-                binding.tvScanSummary.text = "扫描失败：${err.message}"
             }
+        }
+
+        binding.btnQuickScan.setOnClickListener {
+            WarpScanCoordinator.saveScrollPosition(0, 0)
+            WarpScanCoordinator.startScan(store, warpRepo, fullScan = false, scope = selectedScope)
+        }
+        binding.btnFullScan.setOnClickListener {
+            WarpScanCoordinator.saveScrollPosition(0, 0)
+            WarpScanCoordinator.startScan(store, warpRepo, fullScan = true, scope = selectedScope)
+        }
+        binding.btnStopScan.setOnClickListener {
+            WarpScanCoordinator.stopScan(store, warpRepo, adapter.currentItems())
         }
     }
 
-    private fun updateScanProgress(p: WarpScanProgress) {
+    private fun renderState(uiState: WarpScanUiState) {
         if (_binding == null) return
-        val total = p.total.coerceAtLeast(1L)
-        binding.progressScan.max = total.toInt()
-        binding.progressScan.progress = p.scanned.toInt()
-        val nodes = (p.nodes ?: emptyList()).distinctBy { it.ip }
-        val count8x = nodes.count { it.is8x }
+        setScanningUi(uiState.isScanning)
+        if (uiState.isScanning) {
+            binding.progressScan.max = uiState.total.coerceAtLeast(1)
+            binding.progressScan.progress = uiState.scanned.coerceIn(0, uiState.total.coerceAtLeast(1))
+        }
+        binding.tvScanSummary.visibility = if (uiState.summaryText.isBlank()) View.GONE else View.VISIBLE
+        binding.tvScanSummary.text = uiState.summaryText
+
+        val nodes = uiState.nodes
         adapter.submitList(nodes, store.isAutoLowestWarp(), store.getManualWarpNode())
-        binding.tvScanSummary.text = if (p.phase == "detecting_region") {
-            "UDP 扫描完成（共 ${nodes.size} 个，含 8.x 共 $count8x 个），正在实测 Cloudflare 落地地区 (SIN/NRT/LAX)…"
-        } else {
-            "扫描进度 ${p.scanned} / ${p.total} IP · 已发现 ${nodes.size} 个唯一 IP（8.x: $count8x 个）"
+
+        if (!hasRestoredScroll && nodes.isNotEmpty()) {
+            hasRestoredScroll = true
+            val pos = WarpScanCoordinator.lastScrollPosition
+            val offset = WarpScanCoordinator.lastScrollOffset
+            if (pos in nodes.indices) {
+                layoutManager.scrollToPositionWithOffset(pos, offset)
+            }
         }
     }
 
@@ -153,7 +152,23 @@ class WarpNodesFragment : Fragment() {
         binding.progressScan.visibility = if (scanning) View.VISIBLE else View.GONE
     }
 
+    private fun persistScrollPosition() {
+        if (_binding == null) return
+        val firstPos = layoutManager.findFirstVisibleItemPosition()
+        if (firstPos != RecyclerView.NO_POSITION) {
+            val firstView = layoutManager.findViewByPosition(firstPos)
+            val offset = firstView?.top ?: 0
+            WarpScanCoordinator.saveScrollPosition(firstPos, offset)
+        }
+    }
+
+    override fun onPause() {
+        persistScrollPosition()
+        super.onPause()
+    }
+
     override fun onDestroyView() {
+        persistScrollPosition()
         super.onDestroyView()
         _binding = null
     }
@@ -165,15 +180,25 @@ class WarpNodesFragment : Fragment() {
         private var items: List<WarpEndpoint> = emptyList()
         private var autoLowest: Boolean = true
         private var manualSelected: WarpEndpoint? = null
+        private var lowestIp: String? = null
+
+        fun currentItems(): List<WarpEndpoint> = items.toList()
 
         fun submitList(list: List<WarpEndpoint>, auto: Boolean, manual: WarpEndpoint?) {
-            items = list.distinctBy { it.ip }
+            // Preserve the exact order passed in (only deduplicate by IP)
+            val clean = list.distinctBy { it.ip }
+            if (clean == items && autoLowest == auto && manualSelected == manual) {
+                return
+            }
+            items = clean
             autoLowest = auto
             manualSelected = manual
+            lowestIp = items.minByOrNull { it.rttMs }?.ip
             notifyDataSetChanged()
         }
 
         fun refreshSelection(auto: Boolean, manual: WarpEndpoint?) {
+            if (autoLowest == auto && manualSelected == manual) return
             autoLowest = auto
             manualSelected = manual
             notifyDataSetChanged()
@@ -189,7 +214,8 @@ class WarpNodesFragment : Fragment() {
             val ctx = holder.itemView.context
             holder.binding.tvEndpoint.text = item.address
             holder.binding.tvRtt.text = "${item.rttMs} ms"
-            holder.binding.tvLowestBadge.visibility = if (position == 0) View.VISIBLE else View.GONE
+            val isLowest = lowestIp != null && item.ip == lowestIp
+            holder.binding.tvLowestBadge.visibility = if (isLowest) View.VISIBLE else View.GONE
             if (item.is8x) {
                 holder.binding.tv8xBadge.visibility = View.VISIBLE
                 holder.binding.tv8xBadge.text = "8.x"
@@ -216,7 +242,7 @@ class WarpNodesFragment : Fragment() {
             holder.binding.tvRtt.setTextColor(ContextCompat.getColor(ctx, rttColor))
 
             val isSelected = if (autoLowest) {
-                position == 0
+                isLowest
             } else {
                 manualSelected?.ip == item.ip && manualSelected?.port == item.port
             }
@@ -225,11 +251,18 @@ class WarpNodesFragment : Fragment() {
                 if (isSelected) R.color.accent_primary else R.color.stroke_subtle
             )
             holder.binding.cardWarpNode.strokeWidth = if (isSelected) 3 else 1
-            holder.binding.tvNodeSubtitle.text = when {
-                isSelected && autoLowest -> "WireGuard UDP · 连接时自动首选（延迟最低）"
-                isSelected -> "WireGuard UDP · 当前已手动选中"
-                item.is8x -> "Cloudflare WARP 8.x 节点 · 单 IP 唯一可用端口"
-                else -> "WireGuard UDP · 同一 IP 仅保留一个可连通端口"
+            val parts = buildList {
+                if (item.googleRttMs > 0) add("Google ${item.googleRttMs} ms")
+                when {
+                    isSelected && autoLowest -> add("自动首选")
+                    isSelected -> add("已选中")
+                }
+            }
+            if (parts.isEmpty()) {
+                holder.binding.tvNodeSubtitle.visibility = View.GONE
+            } else {
+                holder.binding.tvNodeSubtitle.visibility = View.VISIBLE
+                holder.binding.tvNodeSubtitle.text = parts.joinToString(" · ")
             }
 
             holder.binding.cardWarpNode.setOnClickListener { onClick(item) }

@@ -12,6 +12,7 @@ import androidx.recyclerview.widget.RecyclerView
 import com.vegsh.vpn.BuildConfig
 import com.vegsh.vpn.data.OpenSourceItem
 import com.vegsh.vpn.data.OpenSourceRegistry
+import com.vegsh.vpn.data.PrefsStore
 import com.vegsh.vpn.data.UpdateChecker
 import com.vegsh.vpn.databinding.FragmentAboutBinding
 import com.vegsh.vpn.databinding.ItemOpenSourceBinding
@@ -21,6 +22,7 @@ class AboutFragment : Fragment() {
 
     private var _binding: FragmentAboutBinding? = null
     private val binding get() = _binding!!
+    private lateinit var store: PrefsStore
     private var isCheckingUpdate: Boolean = false
 
     override fun onCreateView(
@@ -34,6 +36,13 @@ class AboutFragment : Fragment() {
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
+        store = PrefsStore(requireContext())
+
+        binding.swGoogleConnectivityCheck.isChecked = store.isGoogleConnectivityCheckEnabled()
+        binding.swGoogleConnectivityCheck.setOnCheckedChangeListener { _, checked ->
+            store.setGoogleConnectivityCheckEnabled(checked)
+        }
+
         binding.tvAboutVersion.text = "v${BuildConfig.VERSION_NAME}"
         binding.tvAboutRepoLink.text = UpdateChecker.GITHUB_REPO_URL
 
@@ -55,7 +64,8 @@ class AboutFragment : Fragment() {
         isCheckingUpdate = true
         binding.btnCheckUpdateAbout.isEnabled = false
         binding.btnCheckUpdateAbout.text = "检查中…"
-        binding.tvUpdateStatusAbout.text = "正在从 GitHub Releases 检查最新版本…"
+        binding.tvUpdateStatusAbout.visibility = View.VISIBLE
+        binding.tvUpdateStatusAbout.text = "正在检查更新…"
 
         viewLifecycleOwner.lifecycleScope.launch {
             val res = UpdateChecker.checkLatestRelease(BuildConfig.VERSION_NAME)

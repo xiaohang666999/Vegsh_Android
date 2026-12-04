@@ -26,6 +26,7 @@ data class WarpEndpoint(
     val ip: String = "",
     val port: Int = 2408,
     val rttMs: Long = 9999L,
+    val googleRttMs: Long = 0L,
     val colo: String = "",
     val region: String = ""
 ) {
@@ -51,6 +52,9 @@ data class WarpScanRequest(
     val ports: List<Int> = emptyList(),
     val fastPorts: Boolean = true,
     val probeColo: Boolean = true,
+    val verifyGoogle: Boolean = true,
+    val verifyConcurrency: Int = 12,
+    val verifyTimeoutMs: Int = 3800,
     val concurrency: Int = 32,
     val timeoutMs: Int = 1150,
     val maxIps: Int = 0
@@ -61,6 +65,8 @@ data class WarpScanProgress(
     val scanned: Long = 0L,
     val total: Long = 0L,
     val found: Long = 0L,
+    val handshakeFound: Long = 0L,
+    val googleFailed: Long = 0L,
     val phase: String = "",
     val nodes: List<WarpEndpoint>? = emptyList()
 )
@@ -72,7 +78,12 @@ data class WireGuardNativeConfig(
     val addressV4: String,
     val addressV6: String,
     val reserved: List<Int>,
-    val mtu: Int = 1280
+    val mtu: Int = 1280,
+    val awgEnabled: Boolean = false,
+    val awgJc: Int = 4,
+    val awgJmin: Int = 40,
+    val awgJmax: Int = 120,
+    val awgI1: String = ""
 )
 
 data class EngineStats(
@@ -130,6 +141,8 @@ data class ChainVpnGateCandidate(
 
 data class ChainConnectRequest(
     val warpConfig: WireGuardNativeConfig,
+    val useMasque: Boolean = false,
+    val masqueConfig: MasqueNativeConfig? = null,
     val candidates: List<ChainVpnGateCandidate>,
     val pingTimeoutMs: Int = 5000
 )
@@ -283,8 +296,21 @@ data class WarpWebProxyResponse(
     val error: String = ""
 )
 
+data class WarpGoogleProbeRequest(
+    val warpConfig: WireGuardNativeConfig,
+    val timeoutMs: Int = 5000
+)
+
+data class WarpGoogleProbeResponse(
+    val ok: Boolean = false,
+    val rttMs: Long = -1L,
+    val error: String = ""
+)
+
 data class ChainProtonRequest(
     val warpConfig: WireGuardNativeConfig,
+    val useMasque: Boolean = false,
+    val masqueConfig: MasqueNativeConfig? = null,
     val account: ProtonGuestAccount,
     val candidates: List<ProtonServerNode>,
     val pingTimeoutMs: Int = 7000
@@ -308,6 +334,70 @@ data class AttachProtonRequest(
     val entryIp: String,
     val port: Int = 51820,
     val mtu: Int = 1280
+)
+
+enum class WarpTransportProtocol(val label: String) {
+    WIREGUARD("WireGuard"),
+    AWG("AWG"),
+    MASQUE("MASQUE")
+}
+
+data class MasqueAccount(
+    val deviceId: String = "",
+    val token: String = "",
+    val privateKey: String = "",
+    val endpointPublicKey: String = "",
+    val endpointV4: String = "162.159.198.1",
+    val ports: List<Int> = listOf(443, 8443, 4443, 500, 4500),
+    val addressV4: String = "172.16.0.2",
+    val addressV6: String = "",
+    val registeredAt: Long = 0L
+) {
+    val isValid: Boolean
+        get() = privateKey.isNotBlank() && endpointPublicKey.isNotBlank()
+
+    val primaryEndpoint: String
+        get() {
+            val host = endpointV4.ifBlank { "162.159.198.1" }
+            val port = ports.firstOrNull { it > 0 } ?: 443
+            return "$host:$port"
+        }
+}
+
+data class MasqueRegisterResponse(
+    val ok: Boolean = false,
+    val deviceId: String = "",
+    val token: String = "",
+    val privateKey: String = "",
+    val endpointPublicKey: String = "",
+    val endpointV4: String = "162.159.198.1",
+    val ports: List<Int>? = emptyList(),
+    val addressV4: String = "172.16.0.2",
+    val addressV6: String = "",
+    val error: String = ""
+)
+
+data class MasqueNativeConfig(
+    val privateKey: String,
+    val endpointPublicKey: String,
+    val endpoint: String,
+    val addressV4: String = "172.16.0.2",
+    val addressV6: String = "",
+    val sni: String = "consumer-masque.cloudflareclient.com",
+    val mtu: Int = 1240,
+    val useHttp2: Boolean = false
+)
+
+data class MasqueProbeRequest(
+    val masqueConfig: MasqueNativeConfig,
+    val timeoutMs: Int = 8000
+)
+
+data class MasqueProbeResponse(
+    val ok: Boolean = false,
+    val rttMs: Long = -1L,
+    val transport: String = "",
+    val error: String = ""
 )
 
 enum class ProxyMode(val label: String, val protocolDesc: String) {

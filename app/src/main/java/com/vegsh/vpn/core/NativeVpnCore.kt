@@ -7,6 +7,10 @@ import com.vegsh.vpn.data.ChainConnectResponse
 import com.vegsh.vpn.data.ChainProtonRequest
 import com.vegsh.vpn.data.ChainProtonResponse
 import com.vegsh.vpn.data.EngineStats
+import com.vegsh.vpn.data.MasqueNativeConfig
+import com.vegsh.vpn.data.MasqueProbeRequest
+import com.vegsh.vpn.data.MasqueProbeResponse
+import com.vegsh.vpn.data.MasqueRegisterResponse
 import com.vegsh.vpn.data.ProtonGuestRequest
 import com.vegsh.vpn.data.ProtonGuestResponse
 import com.vegsh.vpn.data.VpnGateFetchRequest
@@ -14,6 +18,8 @@ import com.vegsh.vpn.data.VpnGateFetchResponse
 import com.vegsh.vpn.data.VpnGateTestProgress
 import com.vegsh.vpn.data.VpnGateTestRequest
 import com.vegsh.vpn.data.WarpEndpoint
+import com.vegsh.vpn.data.WarpGoogleProbeRequest
+import com.vegsh.vpn.data.WarpGoogleProbeResponse
 import com.vegsh.vpn.data.WarpScanProgress
 import com.vegsh.vpn.data.WarpScanRequest
 import com.vegsh.vpn.data.WarpWebProxyRequest
@@ -56,6 +62,10 @@ object NativeVpnCore {
     external fun attachTunToProton(tunFd: Int, requestJson: String): String
     external fun startWarpWebProxy(requestJson: String): String
     external fun stopWarpWebProxy()
+    external fun probeWarpGoogle204(requestJson: String): String
+    external fun registerMasqueAccount(): String
+    external fun probeMasqueGoogle204(requestJson: String): String
+    external fun startMasque(tunFd: Int, cfgJson: String): String
 
     data class KeyPairResult(
         val privateKey: String = "",
@@ -225,6 +235,57 @@ object NativeVpnCore {
         try {
             stopWarpWebProxy()
         } catch (_: Throwable) {
+        }
+    }
+
+    fun probeWarpGoogle204Parsed(req: WarpGoogleProbeRequest): WarpGoogleProbeResponse {
+        if (!loaded) {
+            return WarpGoogleProbeResponse(ok = false, rttMs = -1L, error = "内置 VPN 内核未加载")
+        }
+        return try {
+            val raw = probeWarpGoogle204(gson.toJson(req))
+            gson.fromJson(raw, WarpGoogleProbeResponse::class.java)
+                ?: WarpGoogleProbeResponse(ok = false, rttMs = -1L, error = "内核返回空响应")
+        } catch (t: Throwable) {
+            WarpGoogleProbeResponse(ok = false, rttMs = -1L, error = t.message ?: "Google 连通性检测异常")
+        }
+    }
+
+    fun registerMasqueAccountParsed(): MasqueRegisterResponse {
+        if (!loaded) {
+            return MasqueRegisterResponse(ok = false, error = "内置 VPN 内核未加载")
+        }
+        return try {
+            val raw = registerMasqueAccount()
+            gson.fromJson(raw, MasqueRegisterResponse::class.java)
+                ?: MasqueRegisterResponse(ok = false, error = "内核返回空响应")
+        } catch (t: Throwable) {
+            MasqueRegisterResponse(ok = false, error = t.message ?: "MASQUE 账号注册异常")
+        }
+    }
+
+    fun probeMasqueGoogle204Parsed(req: MasqueProbeRequest): MasqueProbeResponse {
+        if (!loaded) {
+            return MasqueProbeResponse(ok = false, rttMs = -1L, error = "内置 VPN 内核未加载")
+        }
+        return try {
+            val raw = probeMasqueGoogle204(gson.toJson(req))
+            gson.fromJson(raw, MasqueProbeResponse::class.java)
+                ?: MasqueProbeResponse(ok = false, rttMs = -1L, error = "内核返回空响应")
+        } catch (t: Throwable) {
+            MasqueProbeResponse(ok = false, rttMs = -1L, error = t.message ?: "MASQUE Google 连通性检测异常")
+        }
+    }
+
+    fun startMasqueConfig(tunFd: Int, cfg: MasqueNativeConfig): Result<String> {
+        if (!loaded) {
+            return Result.failure(IllegalStateException("内置 VPN 内核未加载"))
+        }
+        val res = startMasque(tunFd, gson.toJson(cfg))
+        return when {
+            res.startsWith("OK:") -> Result.success(res.removePrefix("OK:"))
+            res.isEmpty() -> Result.success("H3/QUIC")
+            else -> Result.failure(IllegalStateException(res.removePrefix("ERROR:")))
         }
     }
 }

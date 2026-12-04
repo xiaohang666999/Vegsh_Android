@@ -162,3 +162,47 @@ func TestProtonHumanVerificationParsing(t *testing.T) {
 		t.Fatalf("expected embed=true verify url, got: %s", hv.Challenge.WebURL)
 	}
 }
+
+func TestMasqueKeyAndTLSConfig(t *testing.T) {
+	_, privB64, pubB64, err := generateMasqueECKeyPair()
+	if err != nil {
+		t.Fatalf("generateMasqueECKeyPair: %v", err)
+	}
+	priv, err := parseMasquePrivateKey(privB64)
+	if err != nil {
+		t.Fatalf("parseMasquePrivateKey: %v", err)
+	}
+	peerPub, err := parseMasquePublicKey(pubB64)
+	if err != nil {
+		t.Fatalf("parseMasquePublicKey: %v", err)
+	}
+	tlsCfg, err := prepareMasqueTLSConfig(priv, peerPub, "")
+	if err != nil {
+		t.Fatalf("prepareMasqueTLSConfig: %v", err)
+	}
+	if tlsCfg.ServerName != masqueDefaultSNI {
+		t.Fatalf("unexpected SNI: %s", tlsCfg.ServerName)
+	}
+	if len(tlsCfg.Certificates) != 1 {
+		t.Fatalf("expected 1 client cert, got %d", len(tlsCfg.Certificates))
+	}
+	if err := tlsCfg.VerifyPeerCertificate(tlsCfg.Certificates[0].Certificate, nil); err != nil {
+		t.Fatalf("VerifyPeerCertificate failed on matching key: %v", err)
+	}
+}
+
+func TestAwgCpsPacketBuilder(t *testing.T) {
+	pkt := buildAwgCpsPacket(defaultAwgI1)
+	if len(pkt) != 6+8+1+8+2+56 {
+		t.Fatalf("unexpected default I1 length: %d", len(pkt))
+	}
+	if pkt[0] != 0xc0 {
+		t.Fatalf("expected QUIC-like first byte 0xc0, got 0x%02x", pkt[0])
+	}
+	tsPkt := buildAwgCpsPacket("<b 0xabcd><rc 4><rd 4><t>")
+	if len(tsPkt) != 2+4+4+4 {
+		t.Fatalf("unexpected custom CPS length: %d", len(tsPkt))
+	}
+}
+
+
