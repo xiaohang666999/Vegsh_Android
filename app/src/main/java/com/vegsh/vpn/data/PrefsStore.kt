@@ -227,7 +227,24 @@ class PrefsStore(context: Context) {
         prefs.edit().putStringSet(KEY_CHECKED_PACKAGES, packages.toSet()).apply()
     }
 
+    fun isLanProxyEnabled(): Boolean = prefs.getBoolean(KEY_LAN_PROXY_ENABLED, false)
+
+    fun setLanProxyEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_LAN_PROXY_ENABLED, enabled).apply()
+    }
+
+    fun getLanProxyPort(): Int {
+        val p = prefs.getInt(KEY_LAN_PROXY_PORT, DEFAULT_LAN_PROXY_PORT)
+        return if (p in 1024..65535) p else DEFAULT_LAN_PROXY_PORT
+    }
+
+    fun setLanProxyPort(port: Int) {
+        val safe = if (port in 1024..65535) port else DEFAULT_LAN_PROXY_PORT
+        prefs.edit().putInt(KEY_LAN_PROXY_PORT, safe).apply()
+    }
+
     companion object {
+        const val DEFAULT_LAN_PROXY_PORT = 10808
         private const val KEY_WARP_ACCOUNT = "warp_account"
         private const val KEY_MASQUE_ACCOUNT = "masque_account"
         private const val KEY_WARP_PROTOCOL = "warp_transport_protocol"
@@ -245,5 +262,7 @@ class PrefsStore(context: Context) {
         private const val KEY_CACHED_PROTON = "cached_proton_servers"
         private const val KEY_PER_APP_MODE = "per_app_mode"
         private const val KEY_CHECKED_PACKAGES = "checked_packages"
+        private const val KEY_LAN_PROXY_ENABLED = "lan_proxy_enabled"
+        private const val KEY_LAN_PROXY_PORT = "lan_proxy_port"
     }
 }

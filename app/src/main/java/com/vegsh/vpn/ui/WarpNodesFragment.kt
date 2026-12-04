@@ -14,7 +14,10 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.vegsh.vpn.R
 import com.vegsh.vpn.data.PrefsStore
+import com.vegsh.vpn.data.ProxyMode
 import com.vegsh.vpn.data.WarpEndpoint
+import com.vegsh.vpn.vpn.ConnectionState
+import com.vegsh.vpn.vpn.VpnRuntimeState
 import com.vegsh.vpn.data.WarpRepository
 import com.vegsh.vpn.data.WarpScanCoordinator
 import com.vegsh.vpn.data.WarpScanUiState
@@ -75,16 +78,36 @@ class WarpNodesFragment : Fragment() {
 
         adapter = WarpNodeAdapter(
             onClick = { node ->
+                val prevManual = store.getManualWarpNode()
+                val wasAuto = store.isAutoLowestWarp()
                 store.setAutoLowestWarp(false)
                 store.setManualWarpNode(node)
                 binding.swAutoLowest.isChecked = false
                 adapter.refreshSelection(false, node)
+
                 val regionPart = node.regionDisplay.takeIf { it.isNotBlank() }?.let { " [$it]" }.orEmpty()
-                Toast.makeText(
-                    requireContext(),
-                    "已手动选择 WARP 节点: ${node.address}$regionPart (${node.rttMs}ms)",
-                    Toast.LENGTH_SHORT
-                ).show()
+                val runtime = VpnRuntimeState.snapshot.value
+                val isActive = runtime.state == ConnectionState.CONNECTED ||
+                    runtime.state == ConnectionState.CONNECTING
+                val usesWarp = store.getProxyMode() != ProxyMode.VPNGATE_DIRECT
+                val isSameConnectedNode = !wasAuto &&
+                    prevManual?.address == node.address &&
+                    runtime.activeWarpEndpoint.contains(node.address)
+
+                if (isActive && usesWarp && !isSameConnectedNode) {
+                    Toast.makeText(
+                        requireContext(),
+                        "正在切换至 ${node.address}$regionPart…",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    (activity as? MainActivity)?.connectVpnNow()
+                } else {
+                    Toast.makeText(
+                        requireContext(),
+                        "已手动选择 WARP 节点: ${node.address}$regionPart (${node.rttMs}ms)",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
             }
         )
 

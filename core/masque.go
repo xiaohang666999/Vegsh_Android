@@ -919,16 +919,24 @@ func (e *VpnEngine) StartMasque(tunFd int, cfg MasqueConfig) (string, error) {
 		assigned = "172.16.0.2"
 	}
 
+	mux, muxErr := NewTunnelMux(assigned, cfg.AddressV6, cfg.MTU)
+
 	e.mu.Lock()
 	if e.attemptID != myID {
 		e.mu.Unlock()
 		rootCancel()
+		if mux != nil {
+			mux.Close()
+		}
 		_ = tunFile.Close()
 		sess.Close()
 		return "", errors.New("连接已取消")
 	}
 	e.masqueSess = sess
 	e.tunFile = tunFile
+	if muxErr == nil && mux != nil {
+		e.activeMux = mux
+	}
 	e.cancel = rootCancel
 	e.connectCancel = nil
 	e.running = true
@@ -942,6 +950,19 @@ func (e *VpnEngine) StartMasque(tunFd int, cfg MasqueConfig) (string, error) {
 	e.rxBytes.Store(0)
 	e.txBytes.Store(0)
 	e.mu.Unlock()
+
+	if muxErr == nil && mux != nil {
+		mux.StartPacketUplinkBridge(func(pkt []byte) error {
+			icmp, werr := sess.ipConn.WritePacket(pkt)
+			if werr == nil {
+				e.txBytes.Add(int64(len(pkt)))
+			}
+			if len(icmp) > 0 {
+				mux.TryDeliverDownlink(icmp)
+			}
+			return werr
+		})
+	}
 
 	// Uplink: Android TUN -> MASQUE CONNECT-IP
 	go func() {
@@ -979,7 +1000,7 @@ func (e *VpnEngine) StartMasque(tunFd int, cfg MasqueConfig) (string, error) {
 		}
 	}()
 
-	// Downlink: MASQUE CONNECT-IP -> Android TUN
+	// Downlink: MASQUE CONNECT-IP -> Android TUN / TunnelMux
 	go func() {
 		buf := make([]byte, 65535)
 		for {
@@ -993,6 +1014,10 @@ func (e *VpnEngine) StartMasque(tunFd int, cfg MasqueConfig) (string, error) {
 				return
 			}
 			if n <= 0 {
+				continue
+			}
+			if mux != nil && mux.TryDeliverDownlink(buf[:n]) {
+				e.rxBytes.Add(int64(n))
 				continue
 			}
 			written, werr := tunFile.Write(buf[:n])

@@ -119,6 +119,7 @@ data class VpnGateNode(
     val rdns: String = "",
     val ispLabel: String = "",
     val isJapanResidential: Boolean = false,
+    val isResidential: Boolean = false,
     val liveRttMs: Long = -1L,
     val google204Ms: Long = -1L,
     val google204Tested: Boolean = false
@@ -127,7 +128,17 @@ data class VpnGateNode(
     val displayEndpoint: String get() = "${remoteHost.ifBlank { ip }}:$remotePort"
     val nodeKey: String get() = "$ip:$remotePort"
     val passedGoogle204: Boolean get() = google204Ms > 0L
+    val isHomeBroadband: Boolean
+        get() = isResidential || isJapanResidential ||
+            ispLabel.contains("家宽") || ispLabel.contains("家庭宽带") ||
+            ispLabel.contains("光宽带") || ispLabel.contains("住宅宽带")
 }
+
+data class ActivePingResponse(
+    val ok: Boolean = false,
+    val rttMs: Long = -1L,
+    val error: String = ""
+)
 
 data class ChainVpnGateCandidate(
     val hostName: String = "",

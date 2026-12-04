@@ -1,6 +1,7 @@
 package com.vegsh.vpn.core
 
 import com.google.gson.Gson
+import com.vegsh.vpn.data.ActivePingResponse
 import com.vegsh.vpn.data.AttachProtonRequest
 import com.vegsh.vpn.data.ChainConnectRequest
 import com.vegsh.vpn.data.ChainConnectResponse
@@ -66,6 +67,9 @@ object NativeVpnCore {
     external fun registerMasqueAccount(): String
     external fun probeMasqueGoogle204(requestJson: String): String
     external fun startMasque(tunFd: Int, cfgJson: String): String
+    external fun startLanProxy(port: Int): String
+    external fun stopLanProxy()
+    external fun pingActiveGoogle204(timeoutMs: Int): String
 
     data class KeyPairResult(
         val privateKey: String = "",
@@ -286,6 +290,40 @@ object NativeVpnCore {
             res.startsWith("OK:") -> Result.success(res.removePrefix("OK:"))
             res.isEmpty() -> Result.success("H3/QUIC")
             else -> Result.failure(IllegalStateException(res.removePrefix("ERROR:")))
+        }
+    }
+
+    fun startLanProxySafe(port: Int): Result<Int> {
+        if (!loaded) {
+            return Result.failure(IllegalStateException("内置 VPN 内核未加载"))
+        }
+        return try {
+            val res = startLanProxy(port)
+            if (res.startsWith("OK:")) {
+                Result.success(res.removePrefix("OK:").toIntOrNull() ?: port)
+            } else {
+                Result.failure(IllegalStateException(res.removePrefix("ERROR:")))
+            }
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
+    }
+
+    fun stopLanProxySafe() {
+        if (!loaded) return
+        runCatching { stopLanProxy() }
+    }
+
+    fun pingActiveGoogle204Parsed(timeoutMs: Int = 4500): ActivePingResponse {
+        if (!loaded) {
+            return ActivePingResponse(ok = false, rttMs = -1L, error = "内置 VPN 内核未加载")
+        }
+        return try {
+            val raw = pingActiveGoogle204(timeoutMs)
+            gson.fromJson(raw, ActivePingResponse::class.java)
+                ?: ActivePingResponse(ok = false, rttMs = -1L, error = "内核返回空响应")
+        } catch (t: Throwable) {
+            ActivePingResponse(ok = false, rttMs = -1L, error = t.message ?: "检测异常")
         }
     }
 }

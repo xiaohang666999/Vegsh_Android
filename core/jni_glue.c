@@ -27,6 +27,9 @@ extern char* VegshProbeWarpGoogle204(char* req);
 extern char* VegshRegisterMasqueAccount(void);
 extern char* VegshProbeMasqueGoogle204(char* req);
 extern char* VegshStartMasque(int tunFd, char* cfg);
+extern char* VegshStartLanProxy(int port);
+extern void VegshStopLanProxy(void);
+extern char* VegshPingActiveGoogle204(int timeoutMs);
 
 static jstring cstr_to_jstring_and_free(JNIEnv* env, char* s) {
     if (s == NULL) {
@@ -227,3 +230,23 @@ Java_com_vegsh_vpn_core_NativeVpnCore_startMasque(JNIEnv* env, jobject thiz, jin
     (*env)->ReleaseStringUTFChars(env, cfgJson, cfg);
     return cstr_to_jstring_and_free(env, res);
 }
+
+JNIEXPORT jstring JNICALL
+Java_com_vegsh_vpn_core_NativeVpnCore_startLanProxy(JNIEnv* env, jobject thiz, jint port) {
+    (void)thiz;
+    return cstr_to_jstring_and_free(env, VegshStartLanProxy((int)port));
+}
+
+JNIEXPORT void JNICALL
+Java_com_vegsh_vpn_core_NativeVpnCore_stopLanProxy(JNIEnv* env, jobject thiz) {
+    (void)env;
+    (void)thiz;
+    VegshStopLanProxy();
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_vegsh_vpn_core_NativeVpnCore_pingActiveGoogle204(JNIEnv* env, jobject thiz, jint timeoutMs) {
+    (void)thiz;
+    return cstr_to_jstring_and_free(env, VegshPingActiveGoogle204((int)timeoutMs));
+}
+

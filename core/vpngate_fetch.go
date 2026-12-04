@@ -49,6 +49,7 @@ type VpnGateNodeJSON struct {
 	Rdns               string `json:"rdns"`
 	IspLabel           string `json:"ispLabel"`
 	IsJapanResidential bool   `json:"isJapanResidential"`
+	IsResidential      bool   `json:"isResidential"`
 	LiveRttMs          int64  `json:"liveRttMs"`
 }
 
@@ -428,6 +429,20 @@ func parseVpnGateCSV(csv string) []VpnGateNodeJSON {
 	return out
 }
 
+var globalResKeywords = []string{
+	"comcast.net", "charter.com", "spectrum.com", "verizon.net", "fios",
+	"sbcglobal.net", "att.net", "cox.net", "frontiernet.net", "rr.com",
+	"shawcable.net", "rogers.com", "bell.ca", "telus.net",
+	"hinet.net", "seed.net.tw", "so-net.net.tw", "tfn.net.tw",
+	"kornet", "hanaro", "powercomm", "broadband", "residential",
+	".res.", ".home.", ".dsl.", ".adsl.", ".vdsl.", ".fiber.", ".ftth.",
+	".cable.", ".dynamic.", ".dyn.", ".dhcp.", ".pool.", ".dial.", ".ppp.",
+	"t-ipconnect.de", "vodafone", "virginmedia", "btcentralplus", "skybroadband",
+	"orange.fr", "proxad.net", "sfr.net", "telecomitalia", "fastwebnet",
+	"singnet.com.sg", "starhub.com", "myrepublic", "tm.net.my", "3bb.co.th",
+	"trueinternet", "totbb", "vnpt.vn", "fpt.vn", "viettel",
+}
+
 func enrichJapanNodesGo(
 	ctx context.Context,
 	nodes []VpnGateNodeJSON,
@@ -436,9 +451,14 @@ func enrichJapanNodesGo(
 ) {
 	sem := make(chan struct{}, 16)
 	var wg sync.WaitGroup
+	nonJpChecked := 0
 	for idx := range nodes {
-		if nodes[idx].CountryShort != "JP" {
-			continue
+		isJP := nodes[idx].CountryShort == "JP"
+		if !isJP {
+			if nonJpChecked >= 48 {
+				continue
+			}
+			nonJpChecked++
 		}
 		i := idx
 		wg.Add(1)
@@ -450,6 +470,38 @@ func enrichJapanNodesGo(
 			n := &nodes[i]
 			hostLower := strings.ToLower(n.HostName)
 			opLower := strings.ToLower(n.Operator)
+
+			if !isJP {
+				ptrCtx, ptrCancel := context.WithTimeout(ctx, 2000*time.Millisecond)
+				names, err := resolver.LookupAddr(ptrCtx, n.IP)
+				ptrCancel()
+				rdns := ""
+				if err == nil && len(names) > 0 {
+					rdns = strings.TrimSuffix(strings.ToLower(names[0]), ".")
+				}
+				n.Rdns = rdns
+				if rdns != "" {
+					for _, kw := range jpDatacenterKeywords {
+						if strings.Contains(rdns, kw) {
+							n.IsResidential = false
+							return
+						}
+					}
+					for _, kw := range globalResKeywords {
+						if strings.Contains(rdns, kw) {
+							n.IsResidential = true
+							return
+						}
+					}
+				}
+				if strings.Contains(opLower, "'s owner") ||
+					strings.Contains(opLower, "desktop-") ||
+					strings.Contains(opLower, "laptop-") ||
+					strings.Contains(opLower, "home") {
+					n.IsResidential = true
+				}
+				return
+			}
 
 			isAcademic := strings.HasPrefix(hostLower, "public-vpn-") ||
 				strings.HasPrefix(n.IP, "219.100.37.")
@@ -464,6 +516,7 @@ func enrichJapanNodesGo(
 			if isAcademic {
 				n.IspLabel = "筑波大学学术中继"
 				n.IsJapanResidential = false
+				n.IsResidential = false
 				return
 			}
 
@@ -505,6 +558,7 @@ func enrichJapanNodesGo(
 				(strings.HasSuffix(rdns, ".jp") || strings.HasSuffix(rdns, ".net") || rdns == "")
 
 			n.IsJapanResidential = matchedIsp != "" || looksPersonal
+			n.IsResidential = n.IsJapanResidential
 			if matchedIsp != "" {
 				n.IspLabel = matchedIsp
 			} else if n.IsJapanResidential {

@@ -8,6 +8,7 @@ package main
 import "C"
 import (
 	"encoding/json"
+	"fmt"
 )
 
 func main() {}
@@ -177,3 +178,23 @@ func VegshStartMasque(tunFd C.int, cfgCStr *C.char) *C.char {
 	}
 	return C.CString("OK:" + transport)
 }
+
+//export VegshStartLanProxy
+func VegshStartLanProxy(port C.int) *C.char {
+	actualPort, err := globalLanProxy.Start(int(port))
+	if err != nil {
+		return C.CString("ERROR:" + err.Error())
+	}
+	return C.CString(fmt.Sprintf("OK:%d", actualPort))
+}
+
+//export VegshStopLanProxy
+func VegshStopLanProxy() {
+	globalLanProxy.Stop()
+}
+
+//export VegshPingActiveGoogle204
+func VegshPingActiveGoogle204(timeoutMs C.int) *C.char {
+	return C.CString(globalEngine.PingActiveTunnelGoogle204(int(timeoutMs)))
+}
+

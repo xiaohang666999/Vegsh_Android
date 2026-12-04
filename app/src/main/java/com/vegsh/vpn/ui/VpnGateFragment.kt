@@ -743,7 +743,15 @@ class VpnGateFragment : Fragment() {
             }
 
             holder.binding.tvVgEndpoint.text =
-                "${item.displayEndpoint} (${item.protocol}) · ${item.hostName}"
+                "${item.displayEndpoint} (${item.protocol})"
+            holder.binding.tvVgResidentialBadge.visibility =
+                if (item.isHomeBroadband) View.VISIBLE else View.GONE
+            if (item.hostName.isNotBlank()) {
+                holder.binding.tvVgHostName.visibility = View.VISIBLE
+                holder.binding.tvVgHostName.text = "· ${item.hostName}"
+            } else {
+                holder.binding.tvVgHostName.visibility = View.GONE
+            }
 
             if (item.rdns.isNotBlank()) {
                 holder.binding.tvVgRdns.visibility = View.VISIBLE
