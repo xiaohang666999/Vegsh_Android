@@ -205,4 +205,47 @@ func TestAwgCpsPacketBuilder(t *testing.T) {
 	}
 }
 
+func TestTunnelMuxFlowKeySymmetry(t *testing.T) {
+	// Synthetic IPv4 TCP packet: 172.16.0.2:51234 -> 1.1.1.1:443
+	up := make([]byte, 40)
+	up[0] = 0x45
+	up[9] = 6 // TCP
+	copy(up[12:16], []byte{172, 16, 0, 2})
+	copy(up[16:20], []byte{1, 1, 1, 1})
+	up[20], up[21] = 0xc8, 0x22 // 51234
+	up[22], up[23] = 0x01, 0xbb // 443
+
+	// Matching downlink reply: 1.1.1.1:443 -> 172.16.0.2:51234
+	down := make([]byte, 40)
+	down[0] = 0x45
+	down[9] = 6
+	copy(down[12:16], []byte{1, 1, 1, 1})
+	copy(down[16:20], []byte{172, 16, 0, 2})
+	down[20], down[21] = 0x01, 0xbb // 443
+	down[22], down[23] = 0xc8, 0x22 // 51234
+
+	ku, oku := extractMuxFlowKey(up, true)
+	kd, okd := extractMuxFlowKey(down, false)
+	if !oku || !okd || ku != kd {
+		t.Fatalf("IPv4 flow key mismatch: up=(%+v,%v) down=(%+v,%v)", ku, oku, kd, okd)
+	}
+
+	// Verify TunnelMux creates and tears down cleanly
+	mux, err := NewTunnelMux("172.16.0.2", "", 1280)
+	if err != nil {
+		t.Fatalf("NewTunnelMux: %v", err)
+	}
+	defer mux.Close()
+	mux.RecordUplinkPacket(up)
+	if !mux.TryDeliverDownlink(down) {
+		t.Fatalf("expected matching downlink packet to be delivered to mux")
+	}
+	// Non-matching port must not be intercepted
+	down[23] = 0x23
+	if mux.TryDeliverDownlink(down) {
+		t.Fatalf("expected non-matching downlink packet to bypass mux")
+	}
+}
+
+
 

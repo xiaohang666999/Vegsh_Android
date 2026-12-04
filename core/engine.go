@@ -93,6 +93,7 @@ type VpnEngine struct {
 	wgNet        *netstack.Net
 	ovpnTun      *tunnel.TUN
 	tunFile      *os.File
+	activeMux    *TunnelMux
 
 	rxBytes atomic.Int64
 	txBytes atomic.Int64
@@ -241,9 +242,15 @@ func (e *VpnEngine) StartWireGuard(tunFd int, cfg WireGuardConfig) error {
 		return errors.New(msg)
 	}
 
+	mux, muxErr := NewTunnelMux(cfg.AddressV4, cfg.AddressV6, cfg.MTU)
+	var wgTun tun.Device = tunDev
+	if muxErr == nil && mux != nil {
+		wgTun = WrapTunWithMux(tunDev, mux)
+	}
+
 	bind := NewWarpBind(conn.NewDefaultBind(), cfg.Reserved, cfg.awgOptions())
 	logger := device.NewLogger(device.LogLevelError, "(vegsh-wg) ")
-	dev := device.NewDevice(tunDev, bind, logger)
+	dev := device.NewDevice(wgTun, bind, logger)
 
 	if err := dev.IpcSet(uapi); err != nil {
 		go dev.Close()
@@ -265,6 +272,7 @@ func (e *VpnEngine) StartWireGuard(tunFd int, cfg WireGuardConfig) error {
 		return errors.New("连接已取消")
 	}
 	e.wgDevice = dev
+	e.activeMux = mux
 	e.running = true
 	e.connecting = false
 	e.mode = "wireguard"
@@ -941,6 +949,35 @@ func (e *VpnEngine) AttachTunToOpenVPN(tunFd int) error {
 	e.tunFile = tunFile
 	ovpnTun := e.ovpnTun
 	myAttemptID := e.attemptID
+	assignedIP := e.assignedIP
+	if assignedIP == "" {
+		assignedIP = "10.211.1.2"
+	}
+
+	mux, muxErr := NewTunnelMux(assignedIP, "", 1380)
+	if muxErr == nil && mux != nil {
+		e.activeMux = mux
+	}
+
+	var ovpnWriteMu sync.Mutex
+	writeOvpn := func(pkt []byte) (int, error) {
+		ovpnWriteMu.Lock()
+		defer ovpnWriteMu.Unlock()
+		return ovpnTun.Write(pkt)
+	}
+
+	if mux != nil {
+		mux.StartPacketUplinkBridge(func(pkt []byte) error {
+			if len(pkt) == 0 || (pkt[0]>>4) != 4 {
+				return nil
+			}
+			written, err := writeOvpn(pkt)
+			if err == nil {
+				e.txBytes.Add(int64(written))
+			}
+			return err
+		})
+	}
 
 	// TUN -> OpenVPN (uplink)
 	go func() {
@@ -964,7 +1001,7 @@ func (e *VpnEngine) AttachTunToOpenVPN(tunFd int) error {
 			}
 			pkt := make([]byte, n)
 			copy(pkt, buf[:n])
-			written, err := ovpnTun.Write(pkt)
+			written, err := writeOvpn(pkt)
 			if err != nil {
 				e.handleTunnelDrop(myAttemptID, "ovpn write: "+err.Error())
 				return
@@ -987,6 +1024,10 @@ func (e *VpnEngine) AttachTunToOpenVPN(tunFd int) error {
 				return
 			}
 			if n <= 0 {
+				continue
+			}
+			if mux != nil && mux.TryDeliverDownlink(buf[:n]) {
+				e.rxBytes.Add(int64(n))
 				continue
 			}
 			written, err := tunFile.Write(buf[:n])
@@ -1023,11 +1064,13 @@ func (e *VpnEngine) handleTunnelDrop(myID uint64, reason string) {
 	ovpnTun := e.ovpnTun
 	wgDevice := e.wgDevice
 	masqueSess := e.masqueSess
+	activeMux := e.activeMux
 	e.cancel = nil
 	e.tunFile = nil
 	e.ovpnTun = nil
 	e.wgDevice = nil
 	e.masqueSess = nil
+	e.activeMux = nil
 	e.wgNet = nil
 	e.mu.Unlock()
 
@@ -1035,6 +1078,9 @@ func (e *VpnEngine) handleTunnelDrop(myID uint64, reason string) {
 		cancel()
 	}
 	go func() {
+		if activeMux != nil {
+			activeMux.Close()
+		}
 		if tunFile != nil {
 			_ = tunFile.Close()
 		}
@@ -1085,6 +1131,7 @@ func (e *VpnEngine) Stop() error {
 	wgDevice := e.wgDevice
 	masqueSess := e.masqueSess
 	protonDevice := e.protonDevice
+	activeMux := e.activeMux
 
 	e.connectCancel = nil
 	e.cancel = nil
@@ -1096,6 +1143,7 @@ func (e *VpnEngine) Stop() error {
 	e.wgDevice = nil
 	e.masqueSess = nil
 	e.protonDevice = nil
+	e.activeMux = nil
 	e.wgNet = nil
 	e.running = false
 	e.connecting = false
@@ -1121,8 +1169,11 @@ func (e *VpnEngine) Stop() error {
 	}
 
 	// Tear down heavier resources asynchronously so Stop() NEVER blocks the caller
-	if tunFile != nil || ovpnTun != nil || pendingDev != nil || pendingMasque != nil || protonDevice != nil || wgDevice != nil || masqueSess != nil {
+	if activeMux != nil || tunFile != nil || ovpnTun != nil || pendingDev != nil || pendingMasque != nil || protonDevice != nil || wgDevice != nil || masqueSess != nil {
 		go func() {
+			if activeMux != nil {
+				activeMux.Close()
+			}
 			if tunFile != nil {
 				_ = tunFile.Close()
 			}

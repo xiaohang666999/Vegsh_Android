@@ -1,5 +1,9 @@
 package com.vegsh.vpn.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
 import android.os.Bundle
 import android.view.LayoutInflater
 import android.view.View
@@ -16,7 +20,12 @@ import com.vegsh.vpn.data.PrefsStore
 import com.vegsh.vpn.data.UpdateChecker
 import com.vegsh.vpn.databinding.FragmentAboutBinding
 import com.vegsh.vpn.databinding.ItemOpenSourceBinding
+import com.vegsh.vpn.vpn.ConnectionState
+import com.vegsh.vpn.vpn.VegshVpnService
+import com.vegsh.vpn.vpn.VpnRuntimeState
 import kotlinx.coroutines.launch
+import java.net.Inet4Address
+import java.net.NetworkInterface
 
 class AboutFragment : Fragment() {
 
@@ -41,6 +50,40 @@ class AboutFragment : Fragment() {
         binding.swGoogleConnectivityCheck.isChecked = store.isGoogleConnectivityCheckEnabled()
         binding.swGoogleConnectivityCheck.setOnCheckedChangeListener { _, checked ->
             store.setGoogleConnectivityCheckEnabled(checked)
+        }
+
+        val initialLanEnabled = store.isLanProxyEnabled()
+        val initialPort = store.getLanProxyPort()
+        binding.swLanProxy.isChecked = initialLanEnabled
+        binding.etLanProxyPort.setText(initialPort.toString())
+        refreshLanProxyUi(initialLanEnabled, initialPort)
+
+        binding.swLanProxy.setOnCheckedChangeListener { _, checked ->
+            store.setLanProxyEnabled(checked)
+            val port = store.getLanProxyPort()
+            refreshLanProxyUi(checked, port)
+            syncLanProxyToServiceIfConnected()
+        }
+
+        binding.btnApplyLanPort.setOnClickListener {
+            val parsed = binding.etLanProxyPort.text?.toString()?.trim()?.toIntOrNull()
+            if (parsed == null || parsed !in 1024..65535) {
+                Toast.makeText(requireContext(), "端口范围 1024-65535", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            store.setLanProxyPort(parsed)
+            refreshLanProxyUi(binding.swLanProxy.isChecked, parsed)
+            syncLanProxyToServiceIfConnected()
+            Toast.makeText(requireContext(), "已保存端口 $parsed", Toast.LENGTH_SHORT).show()
+        }
+
+        binding.tvLanProxyAddress.setOnClickListener {
+            val addr = binding.tvLanProxyAddress.text?.toString().orEmpty()
+            if (addr.isNotBlank()) {
+                val cm = requireContext().getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("Vegsh LAN Proxy", addr))
+                Toast.makeText(requireContext(), "已复制 $addr", Toast.LENGTH_SHORT).show()
+            }
         }
 
         binding.tvAboutVersion.text = "v${BuildConfig.VERSION_NAME}"
@@ -90,6 +133,49 @@ class AboutFragment : Fragment() {
                     Toast.LENGTH_LONG
                 ).show()
             }
+        }
+    }
+
+    private fun refreshLanProxyUi(enabled: Boolean, port: Int) {
+        binding.layoutLanProxyDetails.visibility = if (enabled) View.VISIBLE else View.GONE
+        val ip = detectLanIpv4()
+        binding.tvLanProxyAddress.text = "$ip:$port"
+    }
+
+    private fun syncLanProxyToServiceIfConnected() {
+        if (VpnRuntimeState.snapshot.value.state == ConnectionState.CONNECTED) {
+            val intent = Intent(requireContext(), VegshVpnService::class.java).apply {
+                action = VegshVpnService.ACTION_SYNC_LAN_PROXY
+            }
+            runCatching { requireContext().startService(intent) }
+        }
+    }
+
+    private fun detectLanIpv4(): String {
+        return try {
+            val candidates = mutableListOf<Pair<String, String>>()
+            val ifaces = NetworkInterface.getNetworkInterfaces()
+            while (ifaces != null && ifaces.hasMoreElements()) {
+                val nif = ifaces.nextElement()
+                if (!nif.isUp || nif.isLoopback || nif.isVirtual) continue
+                val name = nif.name.lowercase()
+                if (name.startsWith("tun") || name.startsWith("rmnet") || name.startsWith("ccmni")) continue
+                val addrs = nif.inetAddresses
+                while (addrs.hasMoreElements()) {
+                    val addr = addrs.nextElement()
+                    if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                        val ip = addr.hostAddress ?: continue
+                        if (ip.startsWith("192.168.") || ip.startsWith("10.") || ip.startsWith("172.")) {
+                            candidates.add(name to ip)
+                        }
+                    }
+                }
+            }
+            candidates.firstOrNull { it.first.startsWith("wlan") || it.first.startsWith("ap") || it.first.startsWith("eth") }?.second
+                ?: candidates.firstOrNull()?.second
+                ?: "0.0.0.0"
+        } catch (_: Throwable) {
+            "0.0.0.0"
         }
     }
 

@@ -1450,8 +1450,14 @@ func (e *VpnEngine) AttachTunToProton(tunFd int, reqJSON string) error {
 		return fmt.Errorf("create proton tun from fd %d: %w", tunFd, err)
 	}
 
+	mux, muxErr := NewTunnelMux("10.2.0.2", "", 1280)
+	var protonTun tun.Device = tunDev
+	if muxErr == nil && mux != nil {
+		protonTun = WrapTunWithMux(tunDev, mux)
+	}
+
 	bind := newNetstackUDPBind(warpNet, targetAP)
-	protonDev := device.NewDevice(tunDev, bind, device.NewLogger(device.LogLevelError, "(vegsh-proton-hop2) "))
+	protonDev := device.NewDevice(protonTun, bind, device.NewLogger(device.LogLevelError, "(vegsh-proton-hop2) "))
 	if err := protonDev.IpcSet(uapi); err != nil {
 		go protonDev.Close()
 		return fmt.Errorf("proton wg ipc set: %w", err)
@@ -1468,6 +1474,9 @@ func (e *VpnEngine) AttachTunToProton(tunFd int, reqJSON string) error {
 		return errors.New("连接已取消")
 	}
 	e.protonDevice = protonDev
+	if muxErr == nil && mux != nil {
+		e.activeMux = mux
+	}
 	e.running = true
 	e.connecting = false
 	e.mode = "chain_warp_proton"

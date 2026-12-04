@@ -1,6 +1,6 @@
 # Vegsh
 
-**Vegsh** 是一款基于 Android 平台的自包含多协议 VPN 客户端（当前版本 `v1.2.2`，包名 `com.vegsh.vpn`），内置纯 Go 实现的 **WireGuard (`wireguard-go`) + AmneziaWG (AWG) + MASQUE (RFC 9484 CONNECT-IP over HTTP/3 & HTTP/2) + OpenVPN (`minivpn`) + `gVisor netstack`** 链式代理内核，无需依赖外部 VPN 客户端即可直接完成 **Cloudflare WARP 节点优选、多协议 WARP 直连、VPNGate 链式/直连** 以及 **Proton VPN 游客免邮箱注册 + 链式代理（WARP → Proton VPN）**。
+**Vegsh** 是一款基于 Android 平台的自包含多协议 VPN 客户端（当前版本 `v1.2.3`，包名 `com.vegsh.vpn`），内置纯 Go 实现的 **WireGuard (`wireguard-go`) + AmneziaWG (AWG) + MASQUE (RFC 9484 CONNECT-IP over HTTP/3 & HTTP/2) + OpenVPN (`minivpn`) + `gVisor netstack`** 链式代理内核，无需依赖外部 VPN 客户端即可直接完成 **Cloudflare WARP 节点优选、多协议 WARP 直连、VPNGate 链式/直连** 以及 **Proton VPN 游客免邮箱注册 + 链式代理（WARP → Proton VPN）**。
 
 - **项目主页**：https://github.com/xiaohang666999/Vegsh_Android
 - **Release 下载**：https://github.com/xiaohang666999/Vegsh_Android/releases
@@ -25,15 +25,16 @@
 - **嵌入式人机验证（Code 9001）**：遇到 Proton 要求人机验证时，自动启动本地 WARP HTTP/CONNECT 代理并结合 AndroidX WebKit `ProxyController` 在应用内弹出官方 `verify.proton.me` 验证弹窗，验证通过后自动续传令牌完成注册。
 
 ### 4. 统一的「出口连接」页（VPNGate + Proton VPN）
-- **分区折叠设计**：VPNGate 与 Proton VPN 各自拥有独立操作大框，默认折叠保持界面整洁；点击 **「刷新」** 后自动展开节点列表，支持按国家/地区筛选。
+- **分区折叠设计**：VPNGate 与 Proton VPN 各自拥有独立操作大框，默认折叠保持界面整洁；点击 **「刷新」** 后自动展开节点列表，支持按国家/地区筛选，并在家庭宽带节点 IP 右侧标注 **`家宽`**。
 - **HTTPS Google 204 并发测速**：VPNGate 支持 20 并发执行真实 OpenVPN 握手 + `https://www.google.com/generate_204` 探测，通过节点按 RTT 自动置顶。
 - **一键链式使用**：点击任意 VPNGate 或 Proton 节点的 **「链式使用」** 即可自动跳转首页并立即启动/无缝切换链式隧道。
 
-### 5. Cloudflare WARP 双栈优选扫描与 Google 204 过滤
-- 内置真实 WireGuard Noise `IKpsk2` 握手包探测扫描器（IPv4 + IPv6 双栈），自动对 Cloudflare WARP 边缘网段进行并发测速与单 IP 唯一可用端口去重，支持并发 `https://www.google.com/generate_204` 实测过滤与列表顺序持久化。
-- 设置页提供全局 **Google 连通性检测** 开关，控制扫描过滤与连接前节点测活自动故障转移。
+### 5. Cloudflare WARP 双栈优选扫描、即时切换与定时巡检
+- 内置真实 WireGuard Noise `IKpsk2` 握手包探测扫描器（IPv4 + IPv6 双栈），自动对 Cloudflare WARP 边缘网段进行并发测速与单 IP 唯一可用端口去重，支持并发 `https://www.google.com/generate_204` 实测过滤与列表顺序持久化；已连接状态下点击其他 WARP 节点可直接切换，无需手动断开重连。
+- 连接后每 5 秒在隧道内探测一次 `https://www.google.com/generate_204`，异常时在通知栏提醒一次并提供 **「刷新并切换」** 按钮一键刷新并切换至可用节点。
 
-### 6. 分应用代理与应用内更新
+### 6. 局域网代理共享、分应用代理与应用内更新
+- **局域网代理共享（HTTP / SOCKS5）**：通过 `TunnelMux` 活动隧道复用器在单一端口同时提供 HTTP / HTTPS `CONNECT` 与 SOCKS5 代理，支持自定义端口并在已连接时热启停。
 - **分应用代理（Per-App VPN）**：支持全局代理、白名单、黑名单三种模式，自动排除自身防止回环。
 - **应用内更新**：首页与关于页支持检查 GitHub Releases 最新版本，在应用内直接下载 APK 并调起系统安装器完成覆盖更新。
 
@@ -50,6 +51,8 @@ Android App (Kotlin / Material 3)
          ▼
 libvegshcore.so (Go CGO Shared Library: arm64-v8a / armeabi-v7a)
   ├── engine.go           # WireGuard / AWG / MASQUE / OpenVPN / Proton 链式核心引擎
+  ├── tunnel_mux.go       # 活动隧道 L3 四元组复用器与隧道内实时 Google 204 探测
+  ├── lan_proxy.go        # 局域网共享单端口混合 HTTP / SOCKS5 代理服务器
   ├── masque.go           # Cloudflare WARP MASQUE 两步注册、H3 QUIC / H2 TCP CONNECT-IP 隧道与 204 探测
   ├── reserved_bind.go    # WireGuard Reserved 字节注入 + AmneziaWG (AWG) CPS 伪装包与垃圾包混淆 Bind
   ├── proton.go           # Proton 游客注册、人机验证解析、本地 WARP 网页代理与双重 WG 链路

@@ -58,10 +58,16 @@ class VegshVpnService : VpnService() {
     private var statsJob: Job? = null
 
     @Volatile
+    private var healthMonitorJob: Job? = null
+
+    @Volatile
     private var connectJob: Job? = null
 
     @Volatile
     private var activePfd: ParcelFileDescriptor? = null
+
+    @Volatile
+    private var activeWarpEndpointForAlert: String = ""
 
     override fun onCreate() {
         super.onCreate()
@@ -77,11 +83,30 @@ class VegshVpnService : VpnService() {
                 forceStopAsync()
                 return START_NOT_STICKY
             }
+            ACTION_SYNC_LAN_PROXY -> {
+                serviceScope.launch {
+                    syncLanProxyState()
+                }
+            }
+            ACTION_REFRESH_AND_SWITCH -> {
+                val epoch = connectionEpoch.incrementAndGet()
+                cancelHealthAlertNotification()
+                startForegroundCompat("正在刷新节点并自动切换…")
+                connectJob?.cancel()
+                statsJob?.cancel()
+                healthMonitorJob?.cancel()
+                val failedEndpoint = activeWarpEndpointForAlert
+                connectJob = serviceScope.launch {
+                    refreshAndSwitchWarpNode(epoch, failedEndpoint)
+                }
+            }
             ACTION_START, null -> {
                 val epoch = connectionEpoch.incrementAndGet()
+                cancelHealthAlertNotification()
                 startForegroundCompat("正在初始化 Vegsh VPN 内核…")
                 connectJob?.cancel()
                 statsJob?.cancel()
+                healthMonitorJob?.cancel()
                 connectJob = serviceScope.launch {
                     startVpnInternal(epoch)
                 }
@@ -109,6 +134,7 @@ class VegshVpnService : VpnService() {
         }
 
         // Tear down any previous active tunnel cleanly before starting a new connection
+        NativeVpnCore.stopLanProxySafe()
         runCatching { NativeVpnCore.stopVpn() }
         runCatching {
             activePfd?.close()
@@ -1061,6 +1087,8 @@ class VegshVpnService : VpnService() {
         customStatusMessage: String? = null
     ) {
         if (!isCurrentEpoch(epoch)) return
+        cancelHealthAlertNotification()
+        activeWarpEndpointForAlert = warpEndpoint
         val now = System.currentTimeMillis()
         VpnRuntimeState.update {
             VpnRuntimeSnapshot(
@@ -1075,7 +1103,112 @@ class VegshVpnService : VpnService() {
             )
         }
         updateNotification("已连接 (${mode.protocolDesc}) · $exitNode")
+        serviceScope.launch {
+            if (isCurrentEpoch(epoch)) {
+                syncLanProxyState()
+            }
+        }
         startStatsPolling(epoch)
+        startHealthMonitor(epoch, warpEndpoint, exitNode)
+    }
+
+    private fun syncLanProxyState() {
+        val runtime = VpnRuntimeState.snapshot.value
+        if (runtime.state == ConnectionState.CONNECTED && store.isLanProxyEnabled()) {
+            val port = store.getLanProxyPort()
+            NativeVpnCore.startLanProxySafe(port)
+        } else {
+            NativeVpnCore.stopLanProxySafe()
+        }
+    }
+
+    private fun startHealthMonitor(epoch: Long, warpEndpoint: String, exitNode: String) {
+        healthMonitorJob?.cancel()
+        healthMonitorJob = serviceScope.launch {
+            var alertedForThisNode = false
+            val nodeDisplay = warpEndpoint.ifBlank { exitNode }.ifBlank { "当前节点" }
+            while (isActive && isCurrentEpoch(epoch)) {
+                delay(5000L)
+                if (!isCurrentEpoch(epoch)) break
+                val first = NativeVpnCore.pingActiveGoogle204Parsed(timeoutMs = 4500)
+                if (first.ok) {
+                    continue
+                }
+                if (!isCurrentEpoch(epoch) || alertedForThisNode) {
+                    continue
+                }
+                // Quick confirmation probe to avoid false positives from a single packet drop
+                delay(1000L)
+                if (!isCurrentEpoch(epoch)) break
+                val second = NativeVpnCore.pingActiveGoogle204Parsed(timeoutMs = 4000)
+                if (!second.ok && isCurrentEpoch(epoch) && !alertedForThisNode) {
+                    alertedForThisNode = true
+                    showNodeUnreachableAlert(nodeDisplay)
+                }
+            }
+        }
+    }
+
+    private suspend fun refreshAndSwitchWarpNode(epoch: Long, failedEndpoint: String) {
+        val mode = store.getProxyMode()
+        VpnRuntimeState.update {
+            VpnRuntimeSnapshot(
+                state = ConnectionState.CONNECTING,
+                statusMessage = "正在刷新 WARP 节点并切换…",
+                mode = mode
+            )
+        }
+        updateNotification("正在刷新 WARP 节点并切换…")
+
+        // Stop old broken tunnel first so scan runs cleanly over underlying network
+        NativeVpnCore.stopLanProxySafe()
+        runCatching { NativeVpnCore.stopVpn() }
+        runCatching {
+            activePfd?.close()
+            activePfd = null
+        }
+        if (!isCurrentEpoch(epoch)) return
+
+        try {
+            val scanRes = warpRepo.scanEndpoints(
+                fullScan = false,
+                scope = store.getWarpScanScope(),
+                persistResult = true,
+                verifyGoogle = true,
+                onProgress = { p ->
+                    if (isCurrentEpoch(epoch) && p.found > 0) {
+                        updateConnecting(epoch, "正在刷新 WARP 节点… 已发现 ${p.found} 个")
+                    }
+                }
+            )
+            if (!isCurrentEpoch(epoch)) return
+
+            val scanned = scanRes.getOrElse { emptyList() }
+            if (scanned.isNotEmpty()) {
+                val cleanFailed = failedEndpoint.trim()
+                val preferred = scanned.firstOrNull {
+                    it.address.isNotBlank() && !cleanFailed.contains(it.address)
+                } ?: scanned.first()
+
+                if (!store.isAutoLowestWarp() || cleanFailed.contains(scanned.first().address)) {
+                    store.setAutoLowestWarp(false)
+                    store.setManualWarpNode(preferred)
+                }
+                updateConnecting(epoch, "已找到新节点 ${preferred.address}，正在重连…")
+            } else {
+                updateConnecting(epoch, "未扫描到新节点，正在尝试重新连接…")
+            }
+
+            if (isCurrentEpoch(epoch)) {
+                startVpnInternal(epoch)
+            }
+        } catch (_: CancellationException) {
+            // Cancelled by user stop/new connect
+        } catch (t: Throwable) {
+            if (isCurrentEpoch(epoch)) {
+                fail(epoch, humanizeError(t.message ?: "刷新并切换节点失败"))
+            }
+        }
     }
 
     private fun startStatsPolling(epoch: Long) {
@@ -1146,7 +1279,10 @@ class VegshVpnService : VpnService() {
     private fun fail(epoch: Long, reason: String) {
         if (!isCurrentEpoch(epoch)) return
         statsJob?.cancel()
+        healthMonitorJob?.cancel()
+        cancelHealthAlertNotification()
         serviceScope.launch {
+            NativeVpnCore.stopLanProxySafe()
             runCatching { NativeVpnCore.stopVpn() }
         }
         VpnRuntimeState.update {
@@ -1168,6 +1304,8 @@ class VegshVpnService : VpnService() {
         val stopEpoch = connectionEpoch.incrementAndGet()
         connectJob?.cancel()
         statsJob?.cancel()
+        healthMonitorJob?.cancel()
+        cancelHealthAlertNotification()
 
         // Immediately reflect DISCONNECTED in UI so the button is responsive right away
         VpnRuntimeState.update {
@@ -1181,6 +1319,7 @@ class VegshVpnService : VpnService() {
 
         // Abort native Go handshake & tear down tunnel off the Main Thread
         serviceScope.launch(Dispatchers.IO) {
+            NativeVpnCore.stopLanProxySafe()
             runCatching { NativeVpnCore.cancelWarpScan() }
             runCatching { NativeVpnCore.stopVpn() }
             runCatching {
@@ -1201,9 +1340,12 @@ class VegshVpnService : VpnService() {
     override fun onDestroy() {
         connectionEpoch.incrementAndGet()
         statsJob?.cancel()
+        healthMonitorJob?.cancel()
         connectJob?.cancel()
+        cancelHealthAlertNotification()
         // Never block Main Thread on destroy
         Thread {
+            NativeVpnCore.stopLanProxySafe()
             runCatching { NativeVpnCore.cancelWarpScan() }
             runCatching { NativeVpnCore.stopVpn() }
         }.start()
@@ -1222,7 +1364,47 @@ class VegshVpnService : VpnService() {
                 description = "Vegsh 内置 WireGuard / 链式代理隧道运行通知"
             }
             nm.createNotificationChannel(ch)
+
+            val alertCh = NotificationChannel(
+                CHANNEL_ALERT_ID,
+                "Vegsh 节点异常提醒",
+                NotificationManager.IMPORTANCE_DEFAULT
+            ).apply {
+                description = "当当前 VPN 节点无法连通时提醒并支持一键刷新切换"
+            }
+            nm.createNotificationChannel(alertCh)
         }
+    }
+
+    private fun showNodeUnreachableAlert(nodeDisplay: String) {
+        val openIntent = PendingIntent.getActivity(
+            this, 10,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val refreshSwitchIntent = PendingIntent.getService(
+            this, 11,
+            Intent(this, VegshVpnService::class.java).apply {
+                action = ACTION_REFRESH_AND_SWITCH
+            },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val notif = NotificationCompat.Builder(this, CHANNEL_ALERT_ID)
+            .setSmallIcon(R.drawable.ic_vpn_key)
+            .setContentTitle("当前节点可能无法使用")
+            .setContentText("节点 $nodeDisplay 无法连通 Google 204")
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setAutoCancel(true)
+            .setContentIntent(openIntent)
+            .addAction(0, "刷新并切换", refreshSwitchIntent)
+            .build()
+        val nm = getSystemService(NotificationManager::class.java)
+        runCatching { nm.notify(ALERT_NOTIF_ID, notif) }
+    }
+
+    private fun cancelHealthAlertNotification() {
+        val nm = getSystemService(NotificationManager::class.java)
+        runCatching { nm.cancel(ALERT_NOTIF_ID) }
     }
 
     private fun buildNotification(text: String): Notification {
@@ -1263,7 +1445,11 @@ class VegshVpnService : VpnService() {
     companion object {
         const val ACTION_START = "com.vegsh.vpn.ACTION_START"
         const val ACTION_STOP = "com.vegsh.vpn.ACTION_STOP"
+        const val ACTION_SYNC_LAN_PROXY = "com.vegsh.vpn.ACTION_SYNC_LAN_PROXY"
+        const val ACTION_REFRESH_AND_SWITCH = "com.vegsh.vpn.ACTION_REFRESH_AND_SWITCH"
         private const val CHANNEL_ID = "vegsh_vpn_channel"
+        private const val CHANNEL_ALERT_ID = "vegsh_vpn_alert_channel"
         private const val NOTIF_ID = 1001
+        private const val ALERT_NOTIF_ID = 1002
     }
 }
