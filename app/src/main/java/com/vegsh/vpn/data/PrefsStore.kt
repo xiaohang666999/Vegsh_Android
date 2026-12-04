@@ -21,6 +21,32 @@ class PrefsStore(context: Context) {
         prefs.edit().putString(KEY_WARP_ACCOUNT, gson.toJson(account)).apply()
     }
 
+    fun getMasqueAccount(): MasqueAccount? {
+        val raw = prefs.getString(KEY_MASQUE_ACCOUNT, null) ?: return null
+        return try {
+            gson.fromJson(raw, MasqueAccount::class.java)?.takeIf { it.isValid }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    fun saveMasqueAccount(account: MasqueAccount) {
+        prefs.edit().putString(KEY_MASQUE_ACCOUNT, gson.toJson(account)).apply()
+    }
+
+    fun getWarpProtocol(): WarpTransportProtocol {
+        val name = prefs.getString(KEY_WARP_PROTOCOL, WarpTransportProtocol.WIREGUARD.name)
+        return try {
+            WarpTransportProtocol.valueOf(name ?: WarpTransportProtocol.WIREGUARD.name)
+        } catch (_: Throwable) {
+            WarpTransportProtocol.WIREGUARD
+        }
+    }
+
+    fun setWarpProtocol(protocol: WarpTransportProtocol) {
+        prefs.edit().putString(KEY_WARP_PROTOCOL, protocol.name).apply()
+    }
+
     fun getWarpHelperAccount(): WarpAccount? {
         val raw = prefs.getString(KEY_WARP_HELPER_ACCOUNT, null) ?: return null
         return try {
@@ -39,15 +65,34 @@ class PrefsStore(context: Context) {
         return try {
             val type = object : TypeToken<List<WarpEndpoint>>() {}.type
             val list: List<WarpEndpoint> = gson.fromJson(raw, type) ?: emptyList()
-            list.distinctBy { it.ip }.sortedWith(compareBy<WarpEndpoint> { it.rttMs }.thenBy { it.ip })
+            // Preserve the exact saved order without re-sorting
+            list.distinctBy { it.ip }
         } catch (_: Throwable) {
             emptyList()
         }
     }
 
     fun saveWarpNodes(nodes: List<WarpEndpoint>) {
-        val clean = nodes.distinctBy { it.ip }.sortedWith(compareBy<WarpEndpoint> { it.rttMs }.thenBy { it.ip })
+        // Preserve the exact display/stop order when persisting
+        val clean = nodes.distinctBy { it.ip }
         prefs.edit().putString(KEY_WARP_NODES, gson.toJson(clean)).apply()
+    }
+
+    fun getWarpScanScope(): String = prefs.getString(KEY_WARP_SCAN_SCOPE, "all") ?: "all"
+
+    fun setWarpScanScope(scope: String) {
+        prefs.edit().putString(KEY_WARP_SCAN_SCOPE, scope).apply()
+    }
+
+    /**
+     * Global toggle for Google connectivity check (enabled by default).
+     * Controls both WARP node scan concurrent Google 204 filtering and pre-connect probing.
+     */
+    fun isGoogleConnectivityCheckEnabled(): Boolean =
+        prefs.getBoolean(KEY_GOOGLE_CONNECTIVITY_CHECK, true)
+
+    fun setGoogleConnectivityCheckEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_GOOGLE_CONNECTIVITY_CHECK, enabled).apply()
     }
 
     fun isAutoLowestWarp(): Boolean = prefs.getBoolean(KEY_AUTO_LOWEST_WARP, true)
@@ -184,8 +229,12 @@ class PrefsStore(context: Context) {
 
     companion object {
         private const val KEY_WARP_ACCOUNT = "warp_account"
+        private const val KEY_MASQUE_ACCOUNT = "masque_account"
+        private const val KEY_WARP_PROTOCOL = "warp_transport_protocol"
         private const val KEY_WARP_HELPER_ACCOUNT = "warp_helper_account"
         private const val KEY_WARP_NODES = "warp_nodes"
+        private const val KEY_WARP_SCAN_SCOPE = "warp_scan_scope"
+        private const val KEY_GOOGLE_CONNECTIVITY_CHECK = "google_connectivity_check_enabled"
         private const val KEY_AUTO_LOWEST_WARP = "auto_lowest_warp"
         private const val KEY_MANUAL_WARP_NODE = "manual_warp_node"
         private const val KEY_PROXY_MODE = "proxy_mode"

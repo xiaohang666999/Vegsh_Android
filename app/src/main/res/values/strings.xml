@@ -5,5 +5,5 @@
     <string name="nav_warp">WARP节点</string>
     <string name="nav_vpngate">出口连接</string>
     <string name="nav_apps">分应用</string>
-    <string name="nav_about">关于</string>
+    <string name="nav_about">设置</string>
 </resources>

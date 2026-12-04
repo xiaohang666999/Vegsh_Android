@@ -208,7 +208,7 @@ func FetchVpnGateNodes(reqJSON string) string {
 		if err != nil {
 			return marshalVpnGateResp(VpnGateFetchResponse{Error: "创建 WARP 网络栈失败: " + err.Error()})
 		}
-		bind := NewReservedBind(conn.NewDefaultBind(), req.WarpConfig.Reserved)
+		bind := NewWarpBind(conn.NewDefaultBind(), req.WarpConfig.Reserved, req.WarpConfig.awgOptions())
 		dev := device.NewDevice(netTun, bind, device.NewLogger(device.LogLevelSilent, ""))
 		if err := dev.IpcSet(uapi); err != nil {
 			dev.Close()

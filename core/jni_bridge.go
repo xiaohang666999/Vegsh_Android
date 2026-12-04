@@ -147,3 +147,33 @@ func VegshStartWarpWebProxy(reqCStr *C.char) *C.char {
 func VegshStopWarpWebProxy() {
 	StopWarpWebProxy()
 }
+
+//export VegshProbeWarpGoogle204
+func VegshProbeWarpGoogle204(reqCStr *C.char) *C.char {
+	req := C.GoString(reqCStr)
+	return C.CString(ProbeWarpGoogle204(req))
+}
+
+//export VegshRegisterMasqueAccount
+func VegshRegisterMasqueAccount() *C.char {
+	return C.CString(RegisterMasqueAccountJSON())
+}
+
+//export VegshProbeMasqueGoogle204
+func VegshProbeMasqueGoogle204(reqCStr *C.char) *C.char {
+	req := C.GoString(reqCStr)
+	return C.CString(ProbeMasqueGoogle204(req))
+}
+
+//export VegshStartMasque
+func VegshStartMasque(tunFd C.int, cfgCStr *C.char) *C.char {
+	var cfg MasqueConfig
+	if err := json.Unmarshal([]byte(C.GoString(cfgCStr)), &cfg); err != nil {
+		return C.CString("ERROR:invalid masque config: " + err.Error())
+	}
+	transport, err := globalEngine.StartMasque(int(tunFd), cfg)
+	if err != nil {
+		return C.CString("ERROR:" + err.Error())
+	}
+	return C.CString("OK:" + transport)
+}

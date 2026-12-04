@@ -23,6 +23,10 @@ extern char* VegshPrepareChainWarpProton(char* req);
 extern char* VegshAttachTunToProton(int tunFd, char* req);
 extern char* VegshStartWarpWebProxy(char* req);
 extern void VegshStopWarpWebProxy(void);
+extern char* VegshProbeWarpGoogle204(char* req);
+extern char* VegshRegisterMasqueAccount(void);
+extern char* VegshProbeMasqueGoogle204(char* req);
+extern char* VegshStartMasque(int tunFd, char* cfg);
 
 static jstring cstr_to_jstring_and_free(JNIEnv* env, char* s) {
     if (s == NULL) {
@@ -189,4 +193,37 @@ Java_com_vegsh_vpn_core_NativeVpnCore_stopWarpWebProxy(JNIEnv* env, jobject thiz
     (void)env;
     (void)thiz;
     VegshStopWarpWebProxy();
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_vegsh_vpn_core_NativeVpnCore_probeWarpGoogle204(JNIEnv* env, jobject thiz, jstring reqJson) {
+    (void)thiz;
+    const char* req = (*env)->GetStringUTFChars(env, reqJson, NULL);
+    char* res = VegshProbeWarpGoogle204((char*)req);
+    (*env)->ReleaseStringUTFChars(env, reqJson, req);
+    return cstr_to_jstring_and_free(env, res);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_vegsh_vpn_core_NativeVpnCore_registerMasqueAccount(JNIEnv* env, jobject thiz) {
+    (void)thiz;
+    return cstr_to_jstring_and_free(env, VegshRegisterMasqueAccount());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_vegsh_vpn_core_NativeVpnCore_probeMasqueGoogle204(JNIEnv* env, jobject thiz, jstring reqJson) {
+    (void)thiz;
+    const char* req = (*env)->GetStringUTFChars(env, reqJson, NULL);
+    char* res = VegshProbeMasqueGoogle204((char*)req);
+    (*env)->ReleaseStringUTFChars(env, reqJson, req);
+    return cstr_to_jstring_and_free(env, res);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_vegsh_vpn_core_NativeVpnCore_startMasque(JNIEnv* env, jobject thiz, jint tunFd, jstring cfgJson) {
+    (void)thiz;
+    const char* cfg = (*env)->GetStringUTFChars(env, cfgJson, NULL);
+    char* res = VegshStartMasque((int)tunFd, (char*)cfg);
+    (*env)->ReleaseStringUTFChars(env, cfgJson, cfg);
+    return cstr_to_jstring_and_free(env, res);
 }

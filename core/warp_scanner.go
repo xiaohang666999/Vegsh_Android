@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -116,48 +118,56 @@ var coloNames = map[string]string{
 }
 
 type WarpScanRequest struct {
-	PrivateKey    string   `json:"privateKey"`
-	PeerPublicKey string   `json:"peerPublicKey"`
-	AddressV4     string   `json:"addressV4"`
-	Reserved      []byte   `json:"reserved"`
-	CIDRs         []string `json:"cidrs"`
-	Scope         string   `json:"scope"` // "all" (default), "only_8x", "classic"
-	Ports         []int    `json:"ports"`
-	FastPorts     bool     `json:"fastPorts"`
-	ProbeColo     bool     `json:"probeColo"`
-	Concurrency   int      `json:"concurrency"`
-	TimeoutMs     int      `json:"timeoutMs"`
-	MaxIPs        int      `json:"maxIps"` // 0 = all IPs in CIDRs
+	PrivateKey        string   `json:"privateKey"`
+	PeerPublicKey     string   `json:"peerPublicKey"`
+	AddressV4         string   `json:"addressV4"`
+	Reserved          []byte   `json:"reserved"`
+	CIDRs             []string `json:"cidrs"`
+	Scope             string   `json:"scope"` // "all" (default), "only_8x", "classic", "ipv6", "dual"
+	Ports             []int    `json:"ports"`
+	FastPorts         bool     `json:"fastPorts"`
+	ProbeColo         bool     `json:"probeColo"`
+	VerifyGoogle      bool     `json:"verifyGoogle"`
+	VerifyConcurrency int      `json:"verifyConcurrency"`
+	VerifyTimeoutMs   int      `json:"verifyTimeoutMs"`
+	Concurrency       int      `json:"concurrency"`
+	TimeoutMs         int      `json:"timeoutMs"`
+	MaxIPs            int      `json:"maxIps"` // 0 = all IPs in CIDRs
 }
 
 type WarpNodeResult struct {
-	IP     string `json:"ip"`
-	Port   int    `json:"port"`
-	RttMs  int64  `json:"rttMs"`
-	Colo   string `json:"colo,omitempty"`
-	Region string `json:"region,omitempty"`
+	IP          string `json:"ip"`
+	Port        int    `json:"port"`
+	RttMs       int64  `json:"rttMs"`
+	GoogleRttMs int64  `json:"googleRttMs,omitempty"`
+	Colo        string `json:"colo,omitempty"`
+	Region      string `json:"region,omitempty"`
 }
 
 type WarpScanProgress struct {
-	Scanning bool             `json:"scanning"`
-	Scanned  int64            `json:"scanned"`
-	Total    int64            `json:"total"`
-	Found    int64            `json:"found"`
-	Phase    string           `json:"phase,omitempty"`
-	Nodes    []WarpNodeResult `json:"nodes"`
+	Scanning       bool             `json:"scanning"`
+	Scanned        int64            `json:"scanned"`
+	Total          int64            `json:"total"`
+	Found          int64            `json:"found"`
+	HandshakeFound int64            `json:"handshakeFound"`
+	GoogleFailed   int64            `json:"googleFailed"`
+	Phase          string           `json:"phase,omitempty"`
+	Nodes          []WarpNodeResult `json:"nodes"`
 }
 
 var (
-	scanMu         sync.Mutex
-	scanCancel     context.CancelFunc
-	scanActive     atomic.Bool
-	scanTotal      atomic.Int64
-	scanDone       atomic.Int64
-	scanFoundCount atomic.Int64
-	scanPhaseMu    sync.Mutex
-	scanPhase      string
-	scanFoundMu    sync.Mutex
-	scanFoundList  []WarpNodeResult
+	scanMu             sync.Mutex
+	scanCancel         context.CancelFunc
+	scanActive         atomic.Bool
+	scanTotal          atomic.Int64
+	scanDone           atomic.Int64
+	scanFoundCount     atomic.Int64
+	scanHandshakeCount atomic.Int64
+	scanGoogleFailCnt  atomic.Int64
+	scanPhaseMu        sync.Mutex
+	scanPhase          string
+	scanFoundMu        sync.Mutex
+	scanFoundList      []WarpNodeResult
 )
 
 func setScanPhase(p string) {
@@ -194,12 +204,14 @@ func GetWarpScanProgressJSON() string {
 	})
 
 	prog := WarpScanProgress{
-		Scanning: scanActive.Load(),
-		Scanned:  scanDone.Load(),
-		Total:    scanTotal.Load(),
-		Found:    scanFoundCount.Load(),
-		Phase:    getScanPhase(),
-		Nodes:    nodesCopy,
+		Scanning:       scanActive.Load(),
+		Scanned:        scanDone.Load(),
+		Total:          scanTotal.Load(),
+		Found:          scanFoundCount.Load(),
+		HandshakeFound: scanHandshakeCount.Load(),
+		GoogleFailed:   scanGoogleFailCnt.Load(),
+		Phase:          getScanPhase(),
+		Nodes:          nodesCopy,
 	}
 	b, _ := json.Marshal(prog)
 	return string(b)
@@ -420,7 +432,7 @@ func probeEndpointColo(ctx context.Context, cfg WireGuardConfig) (string, string
 	if err != nil {
 		return "", ""
 	}
-	dev := device.NewDevice(netTun, NewReservedBind(conn.NewDefaultBind(), cfg.Reserved), device.NewLogger(device.LogLevelSilent, ""))
+	dev := device.NewDevice(netTun, NewWarpBind(conn.NewDefaultBind(), cfg.Reserved, cfg.awgOptions()), device.NewLogger(device.LogLevelSilent, ""))
 	defer dev.Close()
 
 	if err := dev.IpcSet(uapi); err != nil {
@@ -609,10 +621,129 @@ func sampleFreshIPv6Warp(count int) []string {
 	return out
 }
 
+// probeEndpointGoogleAndColo brings up one short-lived userspace WireGuard tunnel to
+// a candidate WARP endpoint, executes a real HTTPS GET https://www.google.com/generate_204
+// inside the tunnel, and (only if Google 204 succeeds and probeColo is true) reuses the
+// already-established tunnel to read http://1.1.1.1/cdn-cgi/trace for the PoP region.
+func probeEndpointGoogleAndColo(
+	ctx context.Context,
+	cfg WireGuardConfig,
+	timeout time.Duration,
+	probeColo bool,
+	getCachedGoogleIP func() string,
+	setCachedGoogleIP func(string),
+) (ok bool, googleRttMs int64, colo string, region string) {
+	if ctx.Err() != nil {
+		return false, -1, "", ""
+	}
+	if cfg.MTU <= 0 || cfg.MTU > 1280 {
+		cfg.MTU = 1280
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	dev, tnet, err := startTempWarpNetstack(probeCtx, cfg)
+	if err != nil {
+		return false, -1, "", ""
+	}
+	defer dev.Close()
+
+	targetIP := ""
+	if getCachedGoogleIP != nil {
+		targetIP = getCachedGoogleIP()
+	}
+	if targetIP == "" {
+		resolver := makeNetstackDNSResolver(tnet)
+		resolved := resolveGstaticIPv4(probeCtx, resolver)
+		targetIP = resolved
+		if setCachedGoogleIP != nil && resolved != "" && resolved != defaultGoogle204FallbackIP {
+			setCachedGoogleIP(resolved)
+		}
+	}
+
+	start := time.Now()
+	rawConn, err := tnet.DialContext(probeCtx, "tcp", net.JoinHostPort(targetIP, "443"))
+	if err != nil {
+		return false, -1, "", ""
+	}
+	defer rawConn.Close()
+
+	if dl, hasDl := probeCtx.Deadline(); hasDl {
+		_ = rawConn.SetDeadline(dl)
+	} else {
+		_ = rawConn.SetDeadline(time.Now().Add(timeout))
+	}
+
+	tlsConn := tls.Client(rawConn, &tls.Config{
+		ServerName:         "www.google.com",
+		InsecureSkipVerify: true,
+		MinVersion:         tls.VersionTLS12,
+	})
+	if err := tlsConn.HandshakeContext(probeCtx); err != nil {
+		return false, -1, "", ""
+	}
+	defer tlsConn.Close()
+
+	reqStr := "GET /generate_204 HTTP/1.1\r\nHost: www.google.com\r\nUser-Agent: Mozilla/5.0\r\nConnection: close\r\n\r\n"
+	if _, err := tlsConn.Write([]byte(reqStr)); err != nil {
+		return false, -1, "", ""
+	}
+
+	br := bufio.NewReaderSize(tlsConn, 512)
+	statusLine, err := br.ReadString('\n')
+	if err != nil {
+		return false, -1, "", ""
+	}
+	statusLine = strings.TrimSpace(statusLine)
+	if !strings.Contains(statusLine, " 204") && !strings.Contains(statusLine, " 200") {
+		return false, -1, "", ""
+	}
+
+	rtt := time.Since(start).Milliseconds()
+	if rtt < 1 {
+		rtt = 1
+	}
+
+	// Reuse the already-handshaked tunnel for a fast colo lookup (zero extra WG handshake!)
+	if probeColo && ctx.Err() == nil {
+		coloCtx, coloCancel := context.WithTimeout(ctx, 1200*time.Millisecond)
+		hc := &http.Client{
+			Timeout: 1200 * time.Millisecond,
+			Transport: &http.Transport{
+				DisableKeepAlives: true,
+				DialContext: func(c context.Context, network, address string) (net.Conn, error) {
+					return tnet.DialContext(c, network, address)
+				},
+			},
+		}
+		if req, err := http.NewRequestWithContext(coloCtx, "GET", "http://1.1.1.1/cdn-cgi/trace", nil); err == nil {
+			if resp, err := hc.Do(req); err == nil {
+				body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+				_ = resp.Body.Close()
+				for _, line := range strings.Split(string(body), "\n") {
+					if strings.HasPrefix(line, "colo=") {
+						colo = strings.TrimSpace(strings.TrimPrefix(line, "colo="))
+						region = coloNames[colo]
+						if region == "" {
+							region = colo
+						}
+						break
+					}
+				}
+			}
+		}
+		coloCancel()
+	}
+
+	return true, rtt, colo, region
+}
+
 // RunWarpScan scans Cloudflare WARP IP ranges (supporting all 14 verified active IPv4
 // /24 subnets including all 8 8.x.x.x blocks, plus IPv6 2606:4700:d0/d1::). For each
 // unique IP, it stops immediately once ONE reachable port responds, guaranteeing at
-// most ONE reachable port per unique IP.
+// most ONE reachable port per unique IP. When VerifyGoogle is enabled, each discovered
+// endpoint is concurrently verified against https://www.google.com/generate_204 through
+// a live WARP tunnel BEFORE being added to scanFoundList for real-time display.
 func RunWarpScan(reqJSON string) string {
 	var req WarpScanRequest
 	if err := json.Unmarshal([]byte(reqJSON), &req); err != nil {
@@ -647,6 +778,15 @@ func RunWarpScan(reqJSON string) string {
 	}
 	if req.TimeoutMs <= 0 {
 		req.TimeoutMs = 1150
+	}
+	if req.VerifyConcurrency <= 0 {
+		req.VerifyConcurrency = 16
+	}
+	if req.VerifyConcurrency > 24 {
+		req.VerifyConcurrency = 24
+	}
+	if req.VerifyTimeoutMs <= 0 {
+		req.VerifyTimeoutMs = 3800
 	}
 
 	var localPriv, peerPub [32]byte
@@ -713,6 +853,8 @@ func RunWarpScan(reqJSON string) string {
 	scanTotal.Store(int64(len(ips)))
 	scanDone.Store(0)
 	scanFoundCount.Store(0)
+	scanHandshakeCount.Store(0)
+	scanGoogleFailCnt.Store(0)
 	setScanPhase("probing")
 	scanFoundMu.Lock()
 	scanFoundList = nil
@@ -723,6 +865,71 @@ func RunWarpScan(reqJSON string) string {
 		setScanPhase("done")
 		cancel()
 	}()
+
+	// Optional Stage-2 concurrent Google 204 verification worker pool
+	var verifyCh chan WarpNodeResult
+	var verifyWg sync.WaitGroup
+	if req.VerifyGoogle {
+		verifyCh = make(chan WarpNodeResult, 256)
+		verifyTimeout := time.Duration(req.VerifyTimeoutMs) * time.Millisecond
+
+		var cachedGoogleIPMu sync.RWMutex
+		cachedGoogleIP := ""
+		getCachedGoogleIP := func() string {
+			cachedGoogleIPMu.RLock()
+			ip := cachedGoogleIP
+			cachedGoogleIPMu.RUnlock()
+			return ip
+		}
+		setCachedGoogleIP := func(ip string) {
+			cachedGoogleIPMu.Lock()
+			if cachedGoogleIP == "" {
+				cachedGoogleIP = ip
+			}
+			cachedGoogleIPMu.Unlock()
+		}
+
+		for w := 0; w < req.VerifyConcurrency; w++ {
+			verifyWg.Add(1)
+			go func() {
+				defer verifyWg.Done()
+				for cand := range verifyCh {
+					if ctx.Err() != nil {
+						return
+					}
+					ok, gRtt, colo, region := probeEndpointGoogleAndColo(
+						ctx,
+						WireGuardConfig{
+							PrivateKey:    req.PrivateKey,
+							PeerPublicKey: req.PeerPublicKey,
+							Endpoint:      net.JoinHostPort(cand.IP, strconv.Itoa(cand.Port)),
+							AddressV4:     req.AddressV4,
+							Reserved:      req.Reserved,
+							MTU:           1280,
+						},
+						verifyTimeout,
+						req.ProbeColo,
+						getCachedGoogleIP,
+						setCachedGoogleIP,
+					)
+					if ctx.Err() != nil {
+						return
+					}
+					if ok {
+						cand.GoogleRttMs = gRtt
+						cand.Colo = colo
+						cand.Region = region
+						scanFoundMu.Lock()
+						scanFoundList = append(scanFoundList, cand)
+						scanFoundMu.Unlock()
+						scanFoundCount.Add(1)
+					} else {
+						scanGoogleFailCnt.Add(1)
+					}
+				}
+			}()
+		}
+	}
 
 	ipCh := make(chan string, req.Concurrency*2)
 	timeout := time.Duration(req.TimeoutMs) * time.Millisecond
@@ -747,14 +954,24 @@ func RunWarpScan(reqJSON string) string {
 						if rtt2, ok2 := probeWarpEndpoint(ctx, ip, port, localPriv, peerPub, req.Reserved, timeout); ok2 && rtt2 < rtt {
 							rtt = rtt2
 						}
-						scanFoundMu.Lock()
-						scanFoundList = append(scanFoundList, WarpNodeResult{
+						scanHandshakeCount.Add(1)
+						node := WarpNodeResult{
 							IP:    ip,
 							Port:  port,
 							RttMs: rtt,
-						})
-						scanFoundMu.Unlock()
-						scanFoundCount.Add(1)
+						}
+						if req.VerifyGoogle {
+							// Do NOT expose node yet — send into concurrent Google 204 verification pool
+							select {
+							case <-ctx.Done():
+							case verifyCh <- node:
+							}
+						} else {
+							scanFoundMu.Lock()
+							scanFoundList = append(scanFoundList, node)
+							scanFoundMu.Unlock()
+							scanFoundCount.Add(1)
+						}
 						break // Strictly 1 reachable port per unique IP!
 					}
 				}
@@ -775,13 +992,24 @@ func RunWarpScan(reqJSON string) string {
 	close(ipCh)
 	wg.Wait()
 
-	// Optionally detect real Cloudflare edge datacenter (colo, e.g. SIN 新加坡 / LAX 洛杉矶 / NRT 东京)
-	// for the top 24 fastest unique-IP nodes (prioritizing both lowest latency and 8.x nodes).
-	if req.ProbeColo && ctx.Err() == nil {
+	if req.VerifyGoogle {
+		if ctx.Err() == nil {
+			setScanPhase("verifying_google")
+		}
+		close(verifyCh)
+		verifyWg.Wait()
+	}
+
+	// Only run the separate colo-detection pass when VerifyGoogle is disabled
+	// (when VerifyGoogle is enabled, colo is already fetched inside the same verified tunnel!)
+	if !req.VerifyGoogle && req.ProbeColo && ctx.Err() == nil {
 		setScanPhase("detecting_region")
 		scanFoundMu.Lock()
 		sort.Slice(scanFoundList, func(i, j int) bool {
-			return scanFoundList[i].RttMs < scanFoundList[j].RttMs
+			if scanFoundList[i].RttMs != scanFoundList[j].RttMs {
+				return scanFoundList[i].RttMs < scanFoundList[j].RttMs
+			}
+			return scanFoundList[i].IP < scanFoundList[j].IP
 		})
 		limit := len(scanFoundList)
 		if limit > 24 {

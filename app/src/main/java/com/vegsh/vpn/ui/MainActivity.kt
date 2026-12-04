@@ -57,19 +57,19 @@ class MainActivity : AppCompatActivity() {
                     true
                 }
                 R.id.nav_warp -> {
-                    switchFragment(WarpNodesFragment(), "WARP 节点扫描", "单 IP 唯一可用端口")
+                    switchFragment(WarpNodesFragment(), "WARP 节点", null)
                     true
                 }
                 R.id.nav_vpngate -> {
-                    switchFragment(VpnGateFragment(), "出口连接", "VPNGate 与 Proton VPN 出口节点")
+                    switchFragment(VpnGateFragment(), "出口连接", null)
                     true
                 }
                 R.id.nav_apps -> {
-                    switchFragment(PerAppFragment(), "分应用代理", "按应用控制直连或走 VPN")
+                    switchFragment(PerAppFragment(), "分应用代理", null)
                     true
                 }
                 R.id.nav_about -> {
-                    switchFragment(AboutFragment(), "关于 Vegsh", "开源项目与内置内核")
+                    switchFragment(AboutFragment(), "设置", null)
                     true
                 }
                 else -> false
