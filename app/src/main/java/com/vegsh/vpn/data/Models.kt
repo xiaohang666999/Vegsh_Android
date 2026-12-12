@@ -257,6 +257,7 @@ data class ProtonServerNode(
     val x25519PublicKey: String = "",
     val port: Int = 51820
 ) {
+    val countryCode: String get() = exitCountry.trim().uppercase()
     val nodeKey: String get() = "$name|$entryIp"
     val displayEndpoint: String get() = "$entryIp:${if (port > 0) port else 51820}"
 }
@@ -324,6 +325,7 @@ data class ChainProtonRequest(
     val masqueConfig: MasqueNativeConfig? = null,
     val account: ProtonGuestAccount,
     val candidates: List<ProtonServerNode>,
+    val exitCountry: String = "",
     val pingTimeoutMs: Int = 7000
 )
 
@@ -412,7 +414,7 @@ data class MasqueProbeResponse(
 )
 
 enum class ProxyMode(val label: String, val protocolDesc: String) {
-    WARP_DIRECT("WARP 直连 (默认)", "WireGuard"),
+    WARP_DIRECT("WARP 直连", "WireGuard"),
     CHAIN_WARP_VPNGATE("链式代理 (WARP → VPNGate)", "WireGuard → OpenVPN"),
     CHAIN_WARP_PROTON("链式代理 (WARP → Proton VPN)", "WireGuard → WireGuard"),
     VPNGATE_DIRECT("仅 VPNGate 节点", "OpenVPN")
@@ -425,7 +427,7 @@ enum class PerAppMode(val title: String, val subtitle: String) {
     ),
     PROXY_CHECKED(
         "仅勾选应用走VPN，其余应用直连",
-        "只有下方勾选的应用会走 VPN，其余所有应用直连"
+        "已勾选的应用走 VPN，其余应用直连"
     ),
     GLOBAL_ALL(
         "全局代理（所有应用含系统应用走VPN）",

@@ -101,6 +101,22 @@ class PrefsStore(context: Context) {
         prefs.edit().putBoolean(KEY_AUTO_LOWEST_WARP, enabled).apply()
     }
 
+    fun resetWarpSelection() {
+        prefs.edit()
+            .putBoolean(KEY_AUTO_LOWEST_WARP, true)
+            .remove(KEY_MANUAL_WARP_NODE)
+            .apply()
+    }
+
+    fun selectDirectWarp(node: WarpEndpoint) {
+        prefs.edit()
+            .putString(KEY_PROXY_MODE, ProxyMode.WARP_DIRECT.name)
+            .putString(KEY_WARP_PROTOCOL, getWarpProtocol().forScannedNode().name)
+            .putBoolean(KEY_AUTO_LOWEST_WARP, false)
+            .putString(KEY_MANUAL_WARP_NODE, gson.toJson(node))
+            .apply()
+    }
+
     fun getManualWarpNode(): WarpEndpoint? {
         val raw = prefs.getString(KEY_MANUAL_WARP_NODE, null) ?: return null
         return try {
@@ -173,6 +189,17 @@ class PrefsStore(context: Context) {
 
     fun saveProtonAccount(account: ProtonGuestAccount) {
         prefs.edit().putString(KEY_PROTON_ACCOUNT, gson.toJson(account)).apply()
+    }
+
+    fun getProtonExitCountry(): String = prefs.getString(KEY_PROTON_EXIT_COUNTRY, null).orEmpty()
+
+    // A region is a routing constraint, not the last server that happened to work.
+    fun selectProtonExit(country: String, server: ProtonServerNode? = null) {
+        prefs.edit()
+            .putString(KEY_PROXY_MODE, ProxyMode.CHAIN_WARP_PROTON.name)
+            .putString(KEY_PROTON_EXIT_COUNTRY, country.trim().uppercase())
+            .putString(KEY_SELECTED_PROTON, server?.let { gson.toJson(it) })
+            .apply()
     }
 
     fun getSelectedProtonServer(): ProtonServerNode? {
@@ -258,6 +285,7 @@ class PrefsStore(context: Context) {
         private const val KEY_SELECTED_VPNGATE = "selected_vpngate"
         private const val KEY_CACHED_VPNGATE = "cached_vpngate"
         private const val KEY_PROTON_ACCOUNT = "proton_guest_account"
+        private const val KEY_PROTON_EXIT_COUNTRY = "proton_exit_country"
         private const val KEY_SELECTED_PROTON = "selected_proton_server"
         private const val KEY_CACHED_PROTON = "cached_proton_servers"
         private const val KEY_PER_APP_MODE = "per_app_mode"

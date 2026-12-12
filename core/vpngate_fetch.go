@@ -124,11 +124,7 @@ var jpAcademicOperators = []string{
 	"daiyuu nobori", "academic", "university", "tsukuba", "research",
 }
 
-// FetchVpnGateNodes fetches the VPNGate server list, resolves Japanese PTR (rDNS)
-// records via 1.1.1.1, and probes live reachability. When req.UseWarp is true,
-// ALL DNS, HTTP, PTR, and TCP probe traffic runs through Cloudflare WARP via
-// wireguard-go/tun/netstack so it works reliably even when vpngate.net is blocked
-// locally or when vegsh itself bypasses the Android TUN.
+// FetchVpnGateNodes uses the same network for the server list and PTR lookups.
 func FetchVpnGateNodes(reqJSON string) string {
 	var req VpnGateFetchRequest
 	if err := json.Unmarshal([]byte(reqJSON), &req); err != nil {
@@ -293,7 +289,7 @@ func FetchVpnGateNodes(reqJSON string) string {
 			lastErr = err
 			continue
 		}
-		hreq.Header.Set("User-Agent", "vegsh/1.3 Android")
+		hreq.Header.Set("User-Agent", "vegsh/1.2.4 Android")
 		resp, err := httpClient.Do(hreq)
 		if err != nil {
 			lastErr = err
@@ -336,12 +332,12 @@ func FetchVpnGateNodes(reqJSON string) string {
 	}
 
 	if req.ProbeJpNodes {
-		enrichJapanNodesGo(ctx, nodes, resolver, dialFn)
+		enrichVpnGateNodes(ctx, nodes, resolver)
 	}
 
 	sort.Slice(nodes, func(i, j int) bool {
-		if nodes[i].IsJapanResidential != nodes[j].IsJapanResidential {
-			return nodes[i].IsJapanResidential
+		if nodes[i].IsResidential != nodes[j].IsResidential {
+			return nodes[i].IsResidential
 		}
 		ri := nodes[i].LiveRttMs
 		if ri <= 0 {
@@ -443,150 +439,78 @@ var globalResKeywords = []string{
 	"trueinternet", "totbb", "vnpt.vn", "fpt.vn", "viettel",
 }
 
-func enrichJapanNodesGo(
-	ctx context.Context,
-	nodes []VpnGateNodeJSON,
-	resolver *net.Resolver,
-	dialFn func(ctx context.Context, network, addr string) (net.Conn, error),
-) {
+// Classification is best effort. A generic vpnNNN host name alone is not
+// evidence of a residential connection. Academic and cloud records take priority.
+func classifyVpnGateNode(n *VpnGateNodeJSON) {
+	isJP := n.CountryShort == "JP"
+	op := strings.ToLower(n.Operator)
+	rdns := strings.TrimSuffix(strings.ToLower(n.Rdns), ".")
+	n.IsResidential, n.IsJapanResidential = false, false
+	n.IspLabel = ""
+	academic := strings.HasPrefix(strings.ToLower(n.HostName), "public-vpn-") || strings.HasPrefix(n.IP, "219.100.37.")
+	for _, kw := range jpAcademicOperators {
+		if strings.Contains(op, kw) {
+			academic = true
+			break
+		}
+	}
+	if academic {
+		n.IspLabel = "学术中继"
+		return
+	}
+	for _, kw := range jpDatacenterKeywords {
+		if strings.Contains(rdns, kw) {
+			n.IspLabel = "机房/云节点"
+			return
+		}
+	}
+	if isJP {
+		for _, pat := range jpResPatterns {
+			if strings.Contains(rdns, pat.pattern) {
+				n.IspLabel = pat.label
+				n.IsResidential = true
+				break
+			}
+		}
+	}
+	for _, kw := range globalResKeywords {
+		if strings.Contains(rdns, kw) {
+			n.IsResidential = true
+			break
+		}
+	}
+	if strings.Contains(op, "'s owner") || strings.Contains(op, "desktop-") ||
+		strings.Contains(op, "laptop-") || strings.Contains(op, "home") ||
+		strings.Contains(op, "residential") || strings.Contains(op, "家宽") || strings.Contains(op, "家庭宽带") {
+		n.IsResidential = true
+	}
+	n.IsJapanResidential = isJP && n.IsResidential
+}
+
+// Bound the total time spent on reverse DNS. Offline/slow DNS still allows
+// classification from the server list. Latency tests are user-initiated.
+func enrichVpnGateNodes(parent context.Context, nodes []VpnGateNodeJSON, resolver *net.Resolver) {
+	ctx, cancel := context.WithTimeout(parent, 4*time.Second)
+	defer cancel()
 	sem := make(chan struct{}, 16)
 	var wg sync.WaitGroup
-	nonJpChecked := 0
-	for idx := range nodes {
-		isJP := nodes[idx].CountryShort == "JP"
-		if !isJP {
-			if nonJpChecked >= 48 {
-				continue
-			}
-			nonJpChecked++
+	for i := range nodes {
+		if ctx.Err() != nil {
+			classifyVpnGateNode(&nodes[i])
+			continue
 		}
-		i := idx
+		sem <- struct{}{}
 		wg.Add(1)
-		go func() {
+		go func(n *VpnGateNodeJSON) {
 			defer wg.Done()
-			sem <- struct{}{}
 			defer func() { <-sem }()
-
-			n := &nodes[i]
-			hostLower := strings.ToLower(n.HostName)
-			opLower := strings.ToLower(n.Operator)
-
-			if !isJP {
-				ptrCtx, ptrCancel := context.WithTimeout(ctx, 2000*time.Millisecond)
-				names, err := resolver.LookupAddr(ptrCtx, n.IP)
-				ptrCancel()
-				rdns := ""
-				if err == nil && len(names) > 0 {
-					rdns = strings.TrimSuffix(strings.ToLower(names[0]), ".")
-				}
-				n.Rdns = rdns
-				if rdns != "" {
-					for _, kw := range jpDatacenterKeywords {
-						if strings.Contains(rdns, kw) {
-							n.IsResidential = false
-							return
-						}
-					}
-					for _, kw := range globalResKeywords {
-						if strings.Contains(rdns, kw) {
-							n.IsResidential = true
-							return
-						}
-					}
-				}
-				if strings.Contains(opLower, "'s owner") ||
-					strings.Contains(opLower, "desktop-") ||
-					strings.Contains(opLower, "laptop-") ||
-					strings.Contains(opLower, "home") {
-					n.IsResidential = true
-				}
-				return
+			lookupCtx, stop := context.WithTimeout(ctx, 1500*time.Millisecond)
+			if names, err := resolver.LookupAddr(lookupCtx, n.IP); err == nil && len(names) > 0 {
+				n.Rdns = strings.TrimSuffix(strings.ToLower(names[0]), ".")
 			}
-
-			isAcademic := strings.HasPrefix(hostLower, "public-vpn-") ||
-				strings.HasPrefix(n.IP, "219.100.37.")
-			if !isAcademic {
-				for _, kw := range jpAcademicOperators {
-					if strings.Contains(opLower, kw) {
-						isAcademic = true
-						break
-					}
-				}
-			}
-			if isAcademic {
-				n.IspLabel = "筑波大学学术中继"
-				n.IsJapanResidential = false
-				n.IsResidential = false
-				return
-			}
-
-			// PTR lookup via 1.1.1.1 inside WARP tunnel!
-			ptrCtx, ptrCancel := context.WithTimeout(ctx, 2500*time.Millisecond)
-			names, err := resolver.LookupAddr(ptrCtx, n.IP)
-			ptrCancel()
-			rdns := ""
-			if err == nil && len(names) > 0 {
-				rdns = strings.TrimSuffix(strings.ToLower(names[0]), ".")
-			}
-			n.Rdns = rdns
-
-			if rdns != "" {
-				for _, kw := range jpDatacenterKeywords {
-					if strings.Contains(rdns, kw) {
-						n.IspLabel = "日本机房/云节点"
-						n.IsJapanResidential = false
-						return
-					}
-				}
-			}
-
-			matchedIsp := ""
-			if rdns != "" {
-				for _, pat := range jpResPatterns {
-					if strings.Contains(rdns, pat.pattern) {
-						matchedIsp = pat.label
-						break
-					}
-				}
-			}
-
-			looksPersonal := matchedIsp == "" &&
-				(strings.Contains(opLower, "'s owner") ||
-					strings.Contains(opLower, "desktop-") ||
-					strings.Contains(opLower, "laptop-") ||
-					strings.HasPrefix(hostLower, "vpn")) &&
-				(strings.HasSuffix(rdns, ".jp") || strings.HasSuffix(rdns, ".net") || rdns == "")
-
-			n.IsJapanResidential = matchedIsp != "" || looksPersonal
-			n.IsResidential = n.IsJapanResidential
-			if matchedIsp != "" {
-				n.IspLabel = matchedIsp
-			} else if n.IsJapanResidential {
-				n.IspLabel = "日本家庭宽带"
-			} else {
-				n.IspLabel = "日本其他节点"
-			}
-
-			// Probe live TCP RTT through WARP (shows real hop-2 latency!)
-			if n.IsJapanResidential && n.Protocol == "TCP" {
-				targetHost := n.RemoteHost
-				if targetHost == "" {
-					targetHost = n.IP
-				}
-				pCtx, pCancel := context.WithTimeout(ctx, 2*time.Second)
-				start := time.Now()
-				c, derr := dialFn(pCtx, "tcp", net.JoinHostPort(targetHost, strconv.Itoa(n.RemotePort)))
-				pCancel()
-				if derr == nil && c != nil {
-					_ = c.Close()
-					ms := time.Since(start).Milliseconds()
-					if ms < 1 {
-						ms = 1
-					}
-					n.LiveRttMs = ms
-				}
-			}
-		}()
+			stop()
+			classifyVpnGateNode(n)
+		}(&nodes[i])
 	}
 	wg.Wait()
 }

@@ -30,7 +30,7 @@
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
                     android:layout_weight="1"
-                    android:text="连接时自动选择最低延迟节点"
+                    android:text="自动选择最低延迟节点"
                     android:textColor="@color/text_primary"
                     android:textSize="14sp"
                     android:textStyle="bold" />
@@ -90,7 +90,7 @@
                     android:layout_width="0dp"
                     android:layout_height="42dp"
                     android:layout_weight="1"
-                    android:text="快速刷新扫描"
+                    android:text="快速刷新"
                     android:textSize="13sp" />
 
                 <com.google.android.material.button.MaterialButton

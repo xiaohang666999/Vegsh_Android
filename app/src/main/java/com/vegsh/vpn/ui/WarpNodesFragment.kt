@@ -4,7 +4,6 @@ import android.os.Bundle
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
-import android.widget.Toast
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.Fragment
 import androidx.lifecycle.Lifecycle
@@ -54,6 +53,9 @@ class WarpNodesFragment : Fragment() {
 
         binding.swAutoLowest.isChecked = store.isAutoLowestWarp()
         binding.swAutoLowest.setOnCheckedChangeListener { _, checked ->
+            if (!checked && store.getManualWarpNode() == null) {
+                store.setManualWarpNode(WarpScanCoordinator.state.value.nodes.firstOrNull())
+            }
             store.setAutoLowestWarp(checked)
             adapter.refreshSelection(checked, store.getManualWarpNode())
         }
@@ -76,40 +78,18 @@ class WarpNodesFragment : Fragment() {
             store.setWarpScanScope(selectedScope)
         }
 
-        adapter = WarpNodeAdapter(
-            onClick = { node ->
-                val prevManual = store.getManualWarpNode()
-                val wasAuto = store.isAutoLowestWarp()
-                store.setAutoLowestWarp(false)
-                store.setManualWarpNode(node)
-                binding.swAutoLowest.isChecked = false
-                adapter.refreshSelection(false, node)
-
-                val regionPart = node.regionDisplay.takeIf { it.isNotBlank() }?.let { " [$it]" }.orEmpty()
-                val runtime = VpnRuntimeState.snapshot.value
-                val isActive = runtime.state == ConnectionState.CONNECTED ||
-                    runtime.state == ConnectionState.CONNECTING
-                val usesWarp = store.getProxyMode() != ProxyMode.VPNGATE_DIRECT
-                val isSameConnectedNode = !wasAuto &&
-                    prevManual?.address == node.address &&
-                    runtime.activeWarpEndpoint.contains(node.address)
-
-                if (isActive && usesWarp && !isSameConnectedNode) {
-                    Toast.makeText(
-                        requireContext(),
-                        "正在切换至 ${node.address}$regionPart…",
-                        Toast.LENGTH_SHORT
-                    ).show()
-                    (activity as? MainActivity)?.connectVpnNow()
-                } else {
-                    Toast.makeText(
-                        requireContext(),
-                        "已手动选择 WARP 节点: ${node.address}$regionPart (${node.rttMs}ms)",
-                        Toast.LENGTH_SHORT
-                    ).show()
-                }
-            }
-        )
+        adapter = WarpNodeAdapter { node ->
+            val host = activity as? MainActivity ?: return@WarpNodeAdapter
+            val runtime = VpnRuntimeState.snapshot.value
+            val alreadyDirect = runtime.state == ConnectionState.CONNECTED &&
+                runtime.mode == ProxyMode.WARP_DIRECT && runtime.activeWarpEndpoint == node.address
+            WarpScanCoordinator.stopScan(store, warpRepo, adapter.currentItems(), forConnection = true)
+            store.selectDirectWarp(node)
+            binding.swAutoLowest.isChecked = false
+            adapter.refreshSelection(false, node)
+            host.navigateToHome()
+            if (!alreadyDirect) host.connectVpnNow()
+        }
 
         layoutManager = LinearLayoutManager(requireContext())
         binding.rvWarpNodes.layoutManager = layoutManager
@@ -151,6 +131,7 @@ class WarpNodesFragment : Fragment() {
         binding.tvScanSummary.text = uiState.summaryText
 
         val nodes = uiState.nodes
+        binding.swAutoLowest.isChecked = store.isAutoLowestWarp()
         adapter.submitList(nodes, store.isAutoLowestWarp(), store.getManualWarpNode())
 
         if (!hasRestoredScroll && nodes.isNotEmpty()) {

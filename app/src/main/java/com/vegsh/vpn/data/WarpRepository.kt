@@ -4,8 +4,11 @@ import android.os.Build
 import android.util.Base64
 import com.google.gson.JsonParser
 import com.vegsh.vpn.core.NativeVpnCore
+import com.vegsh.vpn.vpn.ConnectionState
+import com.vegsh.vpn.vpn.VpnRuntimeState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -14,8 +17,11 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicLong
 import okhttp3.MediaType.Companion.toMediaType
@@ -30,6 +36,13 @@ import java.util.TimeZone
 import java.util.concurrent.TimeUnit
 
 class WarpRepository(private val store: PrefsStore) {
+
+    private companion object {
+        val accountLock = Mutex()
+        val helperLock = Mutex()
+        // Native scan progress belongs to a single process-wide scanner.
+        val scanLock = Mutex()
+    }
 
     private val client = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
@@ -46,8 +59,9 @@ class WarpRepository(private val store: PrefsStore) {
     /**
      * Registers a new primary device account directly via Cloudflare WARP's official API.
      */
-    suspend fun registerAccount(): Result<WarpAccount> = registerAccountInternal().onSuccess {
-        store.saveWarpAccount(it)
+    suspend fun registerAccount(force: Boolean = false): Result<WarpAccount> = accountLock.withLock {
+        if (!force) store.getWarpAccount()?.let { return@withLock Result.success(it) }
+        registerAccountInternal().onSuccess { store.saveWarpAccount(it) }
     }
 
     /**
@@ -84,11 +98,9 @@ class WarpRepository(private val store: PrefsStore) {
      * such as fetching VPNGate through the currently connected WARP endpoint without ever
      * conflicting with the primary WireGuard session key.
      */
-    suspend fun getOrRegisterHelperAccount(): Result<WarpAccount> {
-        store.getWarpHelperAccount()?.let { return Result.success(it) }
-        return registerAccountInternal().onSuccess {
-            store.saveWarpHelperAccount(it)
-        }
+    suspend fun getOrRegisterHelperAccount(): Result<WarpAccount> = helperLock.withLock {
+        store.getWarpHelperAccount()?.let { return@withLock Result.success(it) }
+        registerAccountInternal().onSuccess { store.saveWarpHelperAccount(it) }
     }
 
     private suspend fun registerAccountInternal(): Result<WarpAccount> = withContext(Dispatchers.IO) {
@@ -229,8 +241,12 @@ class WarpRepository(private val store: PrefsStore) {
         onProgress: (WarpScanProgress) -> Unit
     ): Result<List<WarpEndpoint>> = withContext(Dispatchers.IO) {
         try {
-            val account = store.getWarpAccount() ?: registerAccount().getOrElse {
-                return@withContext Result.failure(it)
+            check(NativeVpnCore.loaded) { "VPN 内核未加载" }
+            val active = VpnRuntimeState.snapshot.value
+            val account = if (active.state == ConnectionState.CONNECTED && active.activeWarpEndpoint.isNotBlank()) {
+                getOrRegisterHelperAccount().getOrThrow()
+            } else {
+                registerAccount().getOrThrow()
             }
 
             val maxIps = when {
@@ -257,19 +273,25 @@ class WarpRepository(private val store: PrefsStore) {
                 maxIps = maxIps
             )
 
-            var finalResult = WarpScanProgress()
-            coroutineScope {
-                val poller = launch {
-                    while (isActive) {
-                        delay(300)
-                        val p = NativeVpnCore.getScanProgressParsed()
-                        onProgress(p)
+            val finalResult = scanLock.withLock {
+                coroutineScope {
+                    val owner = this
+                    val poller = launch(start = CoroutineStart.UNDISPATCHED) {
+                        try {
+                            while (isActive) {
+                                delay(200)
+                                onProgress(NativeVpnCore.getScanProgressParsed())
+                            }
+                        } finally {
+                            // The blocking JNI call cannot observe coroutine cancellation itself.
+                            if (!owner.isActive) cancelScan()
+                        }
                     }
-                }
-                try {
-                    finalResult = NativeVpnCore.scanWarpEndpointsParsed(req)
-                } finally {
-                    poller.cancel()
+                    try {
+                        NativeVpnCore.scanWarpEndpointsParsed(req)
+                    } finally {
+                        poller.cancel()
+                    }
                 }
             }
 
@@ -277,8 +299,12 @@ class WarpRepository(private val store: PrefsStore) {
             val deduped = (finalResult.nodes ?: emptyList()).distinctBy { it.ip }
 
             if (persistResult && deduped.isNotEmpty()) {
-                store.saveWarpNodes(deduped)
-                WarpScanCoordinator.syncExternalNodes(deduped)
+                withContext(Dispatchers.Main.immediate) {
+                    if (!WarpScanCoordinator.state.value.isScanning) {
+                        store.saveWarpNodes(deduped)
+                        WarpScanCoordinator.syncExternalNodes(deduped)
+                    }
+                }
             }
             onProgress(finalResult.copy(scanning = false, nodes = deduped, found = deduped.size.toLong()))
             Result.success(deduped)
@@ -290,7 +316,7 @@ class WarpRepository(private val store: PrefsStore) {
     }
 
     fun cancelScan() {
-        NativeVpnCore.cancelWarpScan()
+        if (NativeVpnCore.loaded) NativeVpnCore.cancelWarpScan()
     }
 }
 
@@ -300,35 +326,30 @@ data class WarpScanUiState(
     val total: Int = 1,
     val nodes: List<WarpEndpoint> = emptyList(),
     val summaryText: String = "",
-    val hasCustomSummary: Boolean = false
+    val hasFreshNodes: Boolean = false
 ) {
-    companion object {
-        const val DEFAULT_SUMMARY = ""
-    }
+    // A stopped or unsuccessful scan may display old cached nodes for manual use.
+    val firstAvailable: WarpEndpoint? get() = if (hasFreshNodes) nodes.firstOrNull() else null
 }
 
-/**
- * Process-scoped coordinator for WARP endpoint scanning so that:
- * 1. Switching between fragments never cancels an active scan or loses the current list order.
- * 2. Stopping a scan manually immediately freezes and persists the exact displayed node list
- *    and order at the moment Stop was pressed, blocking any late native callbacks from overwriting it.
- * 3. Completing a scan persists the exact final displayed order and restores it faithfully across
- *    fragment switches and app restarts.
- */
+internal suspend fun StateFlow<WarpScanUiState>.awaitFreshWarpNode(): WarpEndpoint {
+    val ready = first { it.firstAvailable != null || !it.isScanning }
+    return ready.firstAvailable ?: throw IllegalStateException(
+        ready.summaryText.ifBlank { "暂无可用的 WARP 节点" }
+    )
+}
+
+/** One scan across tabs; only the current generation can update the list and disk cache. */
 object WarpScanCoordinator {
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val scanGeneration = AtomicLong(0L)
-
     private var activeJob: Job? = null
-    private var hasDiscoveredInCurrentScan: Boolean = false
     private var preScanNodes: List<WarpEndpoint> = emptyList()
-    private var initializedFromPrefs: Boolean = false
+    private var initializedFromPrefs = false
+    private var launched = false
 
-    @Volatile
     var lastScrollPosition: Int = 0
         private set
-
-    @Volatile
     var lastScrollOffset: Int = 0
         private set
 
@@ -345,58 +366,39 @@ object WarpScanCoordinator {
     fun ensureLoaded(store: PrefsStore) {
         if (initializedFromPrefs) return
         initializedFromPrefs = true
-        val cached = store.getWarpNodes()
-        if (cached.isNotEmpty() && !_state.value.isScanning) {
-            _state.value = WarpScanUiState(
-                isScanning = false,
-                nodes = cached,
-                summaryText = buildCachedSummary(cached),
-                hasCustomSummary = true
-            )
-        }
+        syncExternalNodes(store.getWarpNodes())
     }
 
     fun syncExternalNodes(nodes: List<WarpEndpoint>) {
         val clean = nodes.distinctBy { it.ip }
         if (clean.isEmpty() || _state.value.isScanning) return
         initializedFromPrefs = true
-        _state.value = _state.value.copy(
-            nodes = clean,
-            summaryText = buildCachedSummary(clean),
-            hasCustomSummary = true
-        )
+        _state.value = WarpScanUiState(nodes = clean, summaryText = summary(clean))
+    }
+
+    fun onAppLaunch(store: PrefsStore, restoring: Boolean) {
+        // Recreating the activity (e.g. rotation) is not another app launch.
+        if (restoring && launched) return
+        launched = true
+        if (_state.value.isScanning) return
+        store.resetWarpSelection()
+        saveScrollPosition(0, 0)
+        startScan(store, WarpRepository(store), fullScan = false, scope = store.getWarpScanScope())
     }
 
     fun startScan(store: PrefsStore, warpRepo: WarpRepository, fullScan: Boolean, scope: String) {
         ensureLoaded(store)
+        if (_state.value.isScanning) return
         store.setWarpScanScope(scope)
-
         val verifyGoogle = store.isGoogleConnectivityCheckEnabled()
         val gen = scanGeneration.incrementAndGet()
-        activeJob?.cancel()
-        warpRepo.cancelScan()
-
-        val existing = _state.value.nodes.ifEmpty { store.getWarpNodes() }
-        preScanNodes = existing
-        hasDiscoveredInCurrentScan = false
-
-        val startSummary = if (fullScan) "正在全量扫描…" else "正在扫描…"
-
-        // When Google connectivity check is ON, do NOT show unverified/stale nodes up front —
-        // nodes will stream into the list in real time only after passing Google 204.
+        preScanNodes = _state.value.nodes.ifEmpty { store.getWarpNodes() }
         _state.value = WarpScanUiState(
             isScanning = true,
-            scanned = 0,
-            total = 1,
-            nodes = if (verifyGoogle) emptyList() else existing,
-            summaryText = startSummary,
-            hasCustomSummary = true
+            summaryText = if (fullScan) "正在全量扫描…" else "正在快速刷新…"
         )
 
         activeJob = appScope.launch {
-            var finished = false
-            var lastPersistedSnapshot: List<WarpEndpoint> = emptyList()
-
             val result = warpRepo.scanEndpoints(
                 fullScan = fullScan,
                 scope = scope,
@@ -404,128 +406,96 @@ object WarpScanCoordinator {
                 verifyGoogle = verifyGoogle
             ) { progress ->
                 if (!progress.scanning) return@scanEndpoints
-                appScope.launch {
-                    if (finished || scanGeneration.get() != gen) return@launch
+                appScope.launch progressUpdate@{
+                    if (scanGeneration.get() != gen || !_state.value.isScanning) return@progressUpdate
                     val total = progress.total.coerceAtLeast(1L).toInt()
                     val scanned = progress.scanned.toInt().coerceIn(0, total)
-                    val progressNodes = (progress.nodes ?: emptyList()).distinctBy { it.ip }
-
-                    if (progressNodes.isNotEmpty()) {
-                        hasDiscoveredInCurrentScan = true
-                        if (progressNodes != lastPersistedSnapshot) {
-                            lastPersistedSnapshot = progressNodes
-                            store.saveWarpNodes(progressNodes)
-                        }
+                    // The native list contains only completed checks, not raw handshake counts.
+                    val nodes = progress.nodes.orEmpty()
+                    if (nodes.isNotEmpty() && nodes != _state.value.nodes) store.saveWarpNodes(nodes)
+                    val label = when (progress.phase) {
+                        "verifying_google" -> "验证连通性"
+                        "detecting_region" -> "识别地区"
+                        else -> "扫描 $scanned/$total"
                     }
-                    val displayNodes = when {
-                        verifyGoogle -> progressNodes // Strictly show only Google-verified nodes in real time
-                        hasDiscoveredInCurrentScan -> progressNodes
-                        else -> preScanNodes
-                    }
-                    val summary = if (verifyGoogle) {
-                        if (progress.phase == "verifying_google") {
-                            "验证连通性中 · 可用 ${progressNodes.size}"
-                        } else {
-                            "扫描 ${progress.scanned}/${progress.total} · 可用 ${progressNodes.size}"
-                        }
-                    } else {
-                        if (progress.phase == "detecting_region") {
-                            "识别地区中 · 共 ${displayNodes.size} 个"
-                        } else {
-                            "扫描 ${progress.scanned}/${progress.total} · 发现 ${progressNodes.size}"
-                        }
-                    }
-
                     _state.value = WarpScanUiState(
                         isScanning = true,
                         scanned = scanned,
                         total = total,
-                        nodes = displayNodes,
-                        summaryText = summary,
-                        hasCustomSummary = true
+                        nodes = nodes,
+                        summaryText = "$label · 可用 ${nodes.size}",
+                        hasFreshNodes = nodes.isNotEmpty()
                     )
                 }
             }
-
-            finished = true
             if (scanGeneration.get() != gen) return@launch
-
-            result.onSuccess { list ->
-                val clean = list.distinctBy { it.ip }
-                val finalNodes = if (clean.isNotEmpty()) {
-                    store.saveWarpNodes(clean)
-                    clean
-                } else {
-                    // Keep previously saved nodes if nothing reachable was found
-                    preScanNodes
-                }
-                val summary = if (clean.isEmpty()) {
-                    "未扫描到可用节点"
-                } else {
-                    val minRtt = clean.minOf { it.rttMs }
-                    "完成 · ${clean.size} 个可用节点 · 最低 $minRtt ms"
-                }
-                _state.value = WarpScanUiState(
-                    isScanning = false,
-                    scanned = _state.value.total,
-                    total = _state.value.total,
-                    nodes = finalNodes,
-                    summaryText = summary,
-                    hasCustomSummary = true
-                )
-            }.onFailure { err ->
-                if (err is CancellationException) return@onFailure
-                _state.value = _state.value.copy(
-                    isScanning = false,
-                    nodes = if (_state.value.nodes.isNotEmpty()) _state.value.nodes else preScanNodes,
-                    summaryText = "扫描失败：${err.message}",
-                    hasCustomSummary = true
-                )
+            activeJob = null
+            val current = _state.value
+            val fresh = result.getOrNull().orEmpty().ifEmpty { current.nodes }
+            if (fresh.isNotEmpty()) store.saveWarpNodes(fresh)
+            val message = when {
+                fresh.isNotEmpty() -> summary(fresh)
+                result.isFailure -> "刷新失败：${result.exceptionOrNull()?.message}"
+                else -> "未找到可用的 WARP 节点"
             }
+            _state.value = current.copy(
+                isScanning = false,
+                scanned = current.total,
+                nodes = fresh.ifEmpty { preScanNodes },
+                summaryText = message,
+                hasFreshNodes = fresh.isNotEmpty()
+            )
         }
     }
 
     /**
-     * Immediately stops an active scan and persists the exact node list & order that was
-     * visible on screen when the user pressed Stop.
+     * A connection requested during a refresh consumes its first usable result.
+     * Stop further probes with the same WireGuard key before opening the tunnel.
      */
-    fun stopScan(store: PrefsStore, warpRepo: WarpRepository, displayedNodes: List<WarpEndpoint>) {
-        // Bump generation FIRST so no in-flight progress callback or scan completion can overwrite
+    suspend fun takeForConnection(
+        store: PrefsStore,
+        repo: WarpRepository,
+        requireFresh: Boolean
+    ): WarpEndpoint? = withContext(Dispatchers.Main.immediate) {
+        if (!state.value.isScanning && !requireFresh) {
+            if ((!store.isAutoLowestWarp() && store.getManualWarpNode() != null) ||
+                store.getWarpNodes().isNotEmpty()
+            ) return@withContext null
+            startScan(store, repo, fullScan = false, scope = store.getWarpScanScope())
+        }
+        val first = state.awaitFreshWarpNode()
+        if (state.value.isScanning) {
+            stopScan(store, repo, state.value.nodes, forConnection = true)
+        }
+        first
+    }
+
+    fun stopScan(
+        store: PrefsStore,
+        warpRepo: WarpRepository,
+        displayedNodes: List<WarpEndpoint>,
+        forConnection: Boolean = false
+    ) {
+        val current = _state.value
+        if (!current.isScanning) return
         scanGeneration.incrementAndGet()
-        warpRepo.cancelScan()
         activeJob?.cancel()
         activeJob = null
-
-        val candidate = when {
-            hasDiscoveredInCurrentScan && displayedNodes.isNotEmpty() -> displayedNodes
-            hasDiscoveredInCurrentScan && _state.value.nodes.isNotEmpty() -> _state.value.nodes
-            displayedNodes.isNotEmpty() -> displayedNodes
-            preScanNodes.isNotEmpty() -> preScanNodes
-            else -> store.getWarpNodes()
-        }.distinctBy { it.ip }
-
-        if (candidate.isNotEmpty()) {
-            store.saveWarpNodes(candidate)
-        }
-
-        val summary = if (candidate.isEmpty()) {
-            "已停止"
-        } else {
-            val minRtt = candidate.minOf { it.rttMs }
-            "已停止 · ${candidate.size} 个节点 · 最低 $minRtt ms"
-        }
-
-        _state.value = _state.value.copy(
+        warpRepo.cancelScan()
+        val fresh = if (current.hasFreshNodes) displayedNodes.ifEmpty { current.nodes } else emptyList()
+        if (fresh.isNotEmpty()) store.saveWarpNodes(fresh)
+        _state.value = current.copy(
             isScanning = false,
-            nodes = candidate,
-            summaryText = summary,
-            hasCustomSummary = true
+            nodes = fresh.ifEmpty { preScanNodes },
+            hasFreshNodes = fresh.isNotEmpty(),
+            summaryText = when {
+                fresh.isEmpty() -> "已停止刷新，未找到可用的 WARP 节点"
+                forConnection -> summary(fresh)
+                else -> "已停止 · ${summary(fresh)}"
+            }
         )
     }
 
-    private fun buildCachedSummary(nodes: List<WarpEndpoint>): String {
-        if (nodes.isEmpty()) return ""
-        val minRtt = nodes.minOf { it.rttMs }
-        return "${nodes.size} 个节点 · 最低 $minRtt ms"
-    }
+    private fun summary(nodes: List<WarpEndpoint>): String =
+        "${nodes.size} 个节点 · 最低 ${nodes.minOf { it.rttMs }} ms"
 }

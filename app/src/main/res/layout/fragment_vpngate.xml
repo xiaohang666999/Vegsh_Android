@@ -43,7 +43,7 @@
                         <TextView
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
-                            android:text="VPNGate 链式代理节点"
+                            android:text="VPNGate 节点"
                             android:textColor="@color/text_primary"
                             android:textSize="15sp"
                             android:textStyle="bold" />
@@ -137,7 +137,7 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="6dp"
-                    android:text="默认折叠，点击「刷新」后自动展开全部 VPNGate 节点，可按国家筛选并测速"
+                    android:text="暂无节点"
                     android:textColor="@color/text_muted"
                     android:textSize="11sp" />
             </LinearLayout>
@@ -240,6 +240,17 @@
                         app:singleSelection="true" />
                 </HorizontalScrollView>
 
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnConnectProtonRegion"
+                    style="@style/Widget.Material3.Button"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:minHeight="48dp"
+                    android:enabled="false"
+                    android:text="自动连接"
+                    android:textSize="14sp" />
+
                 <com.google.android.material.progressindicator.LinearProgressIndicator
                     android:id="@+id/progressProton"
                     android:layout_width="match_parent"
@@ -254,7 +265,7 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="6dp"
-                    android:text="默认折叠，点击「刷新」后自动获取并展开 Proton VPN 免费节点（支持人机验证）"
+                    android:text="暂无节点"
                     android:textColor="@color/text_muted"
                     android:textSize="11sp" />
             </LinearLayout>

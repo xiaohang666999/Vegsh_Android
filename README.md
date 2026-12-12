@@ -1,6 +1,6 @@
 # Vegsh
 
-**Vegsh** 是一款基于 Android 平台的自包含多协议 VPN 客户端（当前版本 `v1.2.3`，包名 `com.vegsh.vpn`），内置纯 Go 实现的 **WireGuard (`wireguard-go`) + AmneziaWG (AWG) + MASQUE (RFC 9484 CONNECT-IP over HTTP/3 & HTTP/2) + OpenVPN (`minivpn`) + `gVisor netstack`** 链式代理内核，无需依赖外部 VPN 客户端即可直接完成 **Cloudflare WARP 节点优选、多协议 WARP 直连、VPNGate 链式/直连** 以及 **Proton VPN 游客免邮箱注册 + 链式代理（WARP → Proton VPN）**。
+**Vegsh** 是一款基于 Android 平台的自包含多协议 VPN 客户端（当前版本 `v1.2.4`，包名 `com.vegsh.vpn`），内置纯 Go 实现的 **WireGuard (`wireguard-go`) + AmneziaWG (AWG) + MASQUE (RFC 9484 CONNECT-IP over HTTP/3 & HTTP/2) + OpenVPN (`minivpn`) + `gVisor netstack`** 链式代理内核，无需依赖外部 VPN 客户端即可直接完成 **Cloudflare WARP 节点优选、多协议 WARP 直连、VPNGate 链式/直连** 以及 **Proton VPN 游客免邮箱注册 + 链式代理（WARP → Proton VPN）**。
 
 - **项目主页**：https://github.com/xiaohang666999/Vegsh_Android
 - **Release 下载**：https://github.com/xiaohang666999/Vegsh_Android/releases
@@ -24,19 +24,21 @@
 - **免邮箱本地注册**：内置 Ed25519 → X25519 密钥派生、WireGuard 会话证书签发与到期自动续签，自动经由 WARP 通道向 Proton 官方接口注册游客账号并拉取免费节点。
 - **嵌入式人机验证（Code 9001）**：遇到 Proton 要求人机验证时，自动启动本地 WARP HTTP/CONNECT 代理并结合 AndroidX WebKit `ProxyController` 在应用内弹出官方 `verify.proton.me` 验证弹窗，验证通过后自动续传令牌完成注册。
 
-### 4. 统一的「出口连接」页（VPNGate + Proton VPN）
-- **分区折叠设计**：VPNGate 与 Proton VPN 各自拥有独立操作大框，默认折叠保持界面整洁；点击 **「刷新」** 后自动展开节点列表，支持按国家/地区筛选，并在家庭宽带节点 IP 右侧标注 **`家宽`**。
-- **HTTPS Google 204 并发测速**：VPNGate 支持 20 并发执行真实 OpenVPN 握手 + `https://www.google.com/generate_204` 探测，通过节点按 RTT 自动置顶。
-- **一键链式使用**：点击任意 VPNGate 或 Proton 节点的 **「链式使用」** 即可自动跳转首页并立即启动/无缝切换链式隧道。
+### 4. 出口连接
+- **VPNGate**：家宽节点优先，并显示「家宽」标签。该标签根据运营者信息、反向 DNS 和运营商特征推断，不代表运营商认证。可按地区筛选；延迟测试后，同类节点按可用性和 204 延迟排序。
+- **Proton VPN**：选中单个地区后，点「连接 · 地区名」。优先尝试区内低负载节点，连接失败只在该地区重试；「全部」不限制地区。地区选择在重新连接时保留。
+- **指定出口**：单个节点的「链式使用」按钮直接连接该节点，VPNGate 另有直连模式。
 
-### 5. Cloudflare WARP 双栈优选扫描、即时切换与定时巡检
-- 内置真实 WireGuard Noise `IKpsk2` 握手包探测扫描器（IPv4 + IPv6 双栈），自动对 Cloudflare WARP 边缘网段进行并发测速与单 IP 唯一可用端口去重，支持并发 `https://www.google.com/generate_204` 实测过滤与列表顺序持久化；已连接状态下点击其他 WARP 节点可直接切换，无需手动断开重连。
-- 连接后每 5 秒在隧道内探测一次 `https://www.google.com/generate_204`，异常时在通知栏提醒一次并提供 **「刷新并切换」** 按钮一键刷新并切换至可用节点。
+### 5. WARP 节点
+- 启动时按上次的扫描范围快速刷新，自动选择本轮按延迟排序的第一项。启动本身不会发起 VPN 连接。
+- 刷新期间请求连接，首个可用节点出现后立即结束扫描并连接，不用旧缓存代替本轮结果。启用 Google 连通性测试时，仅通过验证的节点可用。等待可取消，扫描失败或停止且无新节点时不发起连接。
+- 点击列表中的节点即切换至 WARP 直连并锁定其 IP 和端口。AWG 保留原协议；MASQUE 使用独立端点，因此手动点选 WireGuard 节点时会切到 WireGuard。仅 VPNGate 直连和 MASQUE 连接不依赖此列表。
+- 支持 IPv4、IPv6、双栈、仅 8.x 以及手动全量扫描。连接后每 5 秒检查一次 Google 204 连通性，异常通知提供「刷新并切换」。
 
 ### 6. 局域网代理共享、分应用代理与应用内更新
 - **局域网代理共享（HTTP / SOCKS5）**：通过 `TunnelMux` 活动隧道复用器在单一端口同时提供 HTTP / HTTPS `CONNECT` 与 SOCKS5 代理，支持自定义端口并在已连接时热启停。
 - **分应用代理（Per-App VPN）**：支持全局代理、白名单、黑名单三种模式，自动排除自身防止回环。
-- **应用内更新**：首页与关于页支持检查 GitHub Releases 最新版本，在应用内直接下载 APK 并调起系统安装器完成覆盖更新。
+- **应用内更新**：首页与关于页支持检查 GitHub Releases 最新版本，在应用内下载 APK 并调起系统安装器。覆盖安装要求包名及签名一致。
 
 ---
 
@@ -76,30 +78,29 @@ libvegshcore.so (Go CGO Shared Library: arm64-v8a / armeabi-v7a)
 
 ### 1. 运行 Go 内核单元测试
 ```bash
-cd core
-go test -v ./...
+(cd core && go test -v ./...)
 ```
 
 ### 2. 编译 Android 原生内核库 (`libvegshcore.so`)
 ```bash
 export ANDROID_NDK_HOME=/path/to/android-sdk/ndk/26.3.11579264
-cd core
-bash build_android_libs.sh
+bash core/build_android_libs.sh
 ```
 编译产物将自动输出到：
 - `app/src/main/jniLibs/arm64-v8a/libvegshcore.so`
 - `app/src/main/jniLibs/armeabi-v7a/libvegshcore.so`
 
 ### 3. 构建 Android APK
-在项目根目录配置 `local.properties`（指定 `sdk.dir`）：
-```bash
-# Debug 包
-gradle assembleDebug
+在项目根目录的 `local.properties` 中设置 `sdk.dir`，或设置 `ANDROID_HOME`。先编译上述两种架构的原生库，再在项目根目录执行：
 
-# Release 包（需在项目根目录放置 vegsh-release.jks）
-gradle assembleRelease
+```bash
+./gradlew :app:testReleaseUnitTest
+./gradlew :app:assembleRelease
 ```
-构建完成的 APK 位于 `app/build/outputs/apk/release/app-release.apk`。
+
+要使用自己的签名，在根目录放置 `vegsh-release.jks`，通过环境变量 `VEGSH_STORE_PASSWORD`、`VEGSH_KEY_ALIAS`（默认 `vegsh`）和 `VEGSH_KEY_PASSWORD`（默认与仓库密码相同）传递签名参数。签名密钥不属于源码。未提供密钥时生成未签名 APK，可使用 Android SDK 的 `apksigner` 签名。
+
+产物目录：`app/build/outputs/apk/release/`。
 
 ---
 

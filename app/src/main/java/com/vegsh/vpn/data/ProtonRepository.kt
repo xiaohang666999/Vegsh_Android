@@ -191,7 +191,10 @@ class ProtonRepository(private val store: PrefsStore) {
             throw IllegalStateException("${resp.error.ifBlank { "Proton VPN 游客注册失败" }}$routeHint")
         }
 
-        // Disconnected (or direct VPNGate mode): try up to 3 candidate WARP endpoints so stale/blocked IPs never break registration
+        // Reuse the ongoing refresh instead of competing for the global native scanner.
+        if (WarpScanCoordinator.state.value.isScanning) {
+            WarpScanCoordinator.state.awaitFreshWarpNode()
+        }
         val account = store.getWarpAccount() ?: warpRepo.registerAccount().getOrNull()
         var lastError = ""
 
@@ -266,13 +269,14 @@ class ProtonRepository(private val store: PrefsStore) {
         val account = resp.account ?: return resp
         store.saveProtonAccount(account)
         val servers = resp.servers.orEmpty()
-        if (servers.isNotEmpty()) {
-            store.saveCachedProtonServers(servers)
-            val currentSel = store.getSelectedProtonServer()
-            val stillValid = currentSel != null && servers.any { it.nodeKey == currentSel.nodeKey }
-            if (!stillValid) {
-                store.setSelectedProtonServer(servers.first())
-            }
+        store.saveCachedProtonServers(servers)
+        // Refresh a pinned server in place. Auto mode must not turn into a pin
+        // on the first server in the global list, particularly on region changes.
+        store.getSelectedProtonServer()?.let { pinned ->
+            val country = store.getProtonExitCountry()
+            store.setSelectedProtonServer(servers.firstOrNull {
+                it.nodeKey == pinned.nodeKey && (country.isBlank() || it.countryCode == country)
+            })
         }
         return resp
     }
@@ -298,10 +302,9 @@ class ProtonRepository(private val store: PrefsStore) {
         cached.take(3).forEach { result.add(it.address) }
 
         if (result.isEmpty()) {
-            val scanned = warpRepo.scanEndpoints(fullScan = false) {}.getOrDefault(emptyList())
-            scanned.sortedBy { if (it.rttMs > 0) it.rttMs else Long.MAX_VALUE }
-                .take(3)
-                .forEach { result.add(it.address) }
+            WarpScanCoordinator.takeForConnection(store, warpRepo, requireFresh = false)
+                ?.let { result.add(it.address) }
+            store.getWarpNodes().take(3).forEach { result.add(it.address) }
         }
         if (result.size < 2) {
             result.add("162.159.192.1:2408")

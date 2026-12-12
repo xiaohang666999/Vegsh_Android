@@ -1,0 +1,98 @@
+package com.vegsh.vpn.data
+
+import com.google.gson.Gson
+import com.google.gson.JsonParser
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import org.junit.Assert.*
+import org.junit.Test
+
+class NodeSelectionTest {
+    private val old = WarpEndpoint("192.0.2.1", 2408, 4)
+    private val fresh = WarpEndpoint("192.0.2.2", 500, 32, 63)
+    private val ipv6 = WarpEndpoint("2001:db8::1", 4500, 84)
+    private val jp = ProtonServerNode(name = "JP-1", exitCountry = "JP", load = 42, entryIp = "192.0.2.10")
+    private val jp2 = jp.copy(name = "JP-2", exitCountry = " jp ", load = 10, entryIp = "192.0.2.11")
+    private val us = jp.copy(name = "US-1", exitCountry = "US", load = 1, entryIp = "192.0.2.12")
+
+    @Test fun manualDirectPinsAddressAndPort() {
+        val candidates = warpCandidates(listOf(old, fresh), ipv6, null, direct = true)
+        assertEquals(listOf("[2001:db8::1]:4500"), candidates.map { it.address })
+        assertEquals(WarpTransportProtocol.WIREGUARD, WarpTransportProtocol.MASQUE.forScannedNode())
+        assertEquals(WarpTransportProtocol.AWG, WarpTransportProtocol.AWG.forScannedNode())
+    }
+
+    @Test fun onlyWireGuardAndAwgRoutesWaitForScannedNodes() {
+        assertTrue(ProxyMode.WARP_DIRECT.usesWarpNodes(WarpTransportProtocol.WIREGUARD))
+        assertTrue(ProxyMode.CHAIN_WARP_PROTON.usesWarpNodes(WarpTransportProtocol.AWG))
+        assertTrue(ProxyMode.CHAIN_WARP_VPNGATE.usesWarpNodes(WarpTransportProtocol.WIREGUARD))
+        assertFalse(ProxyMode.VPNGATE_DIRECT.usesWarpNodes(WarpTransportProtocol.WIREGUARD))
+        assertFalse(ProxyMode.WARP_DIRECT.usesWarpNodes(WarpTransportProtocol.MASQUE))
+    }
+
+    @Test fun earlyConnectionIgnoresCacheAndStartsBeforeScanEnds() = runBlocking {
+        val updates = MutableStateFlow(WarpScanUiState(isScanning = true, nodes = listOf(old)))
+        val result = async(start = CoroutineStart.UNDISPATCHED) { updates.awaitFreshWarpNode() }
+        assertFalse(result.isCompleted)
+        updates.value = WarpScanUiState(isScanning = true, nodes = listOf(fresh, ipv6), hasFreshNodes = true)
+        val first = withTimeout(1500) { result.await() }
+        assertEquals(fresh, first)
+        assertTrue(updates.value.isScanning)
+        val candidates = warpCandidates(listOf(old, fresh), old, first, direct = true)
+        assertEquals(fresh, candidates.first())
+        assertEquals(1, candidates.count { it == fresh })
+    }
+
+    @Test fun finalResultIsUsableAfterPermissionDialog() = runBlocking {
+        val state = MutableStateFlow(WarpScanUiState(nodes = listOf(fresh), hasFreshNodes = true))
+        assertEquals(fresh, state.awaitFreshWarpNode())
+    }
+
+    @Test fun failedOrStoppedScanDoesNotFallBackToCache() = runBlocking {
+        val state = MutableStateFlow(WarpScanUiState(isScanning = true))
+        val result = async(start = CoroutineStart.UNDISPATCHED) { runCatching { state.awaitFreshWarpNode() } }
+        state.value = WarpScanUiState(nodes = listOf(old), summaryText = "刷新失败")
+        assertEquals("刷新失败", withTimeout(1500) { result.await() }.exceptionOrNull()?.message)
+    }
+
+    @Test fun cancellingWaitDoesNotConnectLater() = runBlocking {
+        val state = MutableStateFlow(WarpScanUiState(isScanning = true))
+        val wait = async(start = CoroutineStart.UNDISPATCHED) { state.awaitFreshWarpNode() }
+        wait.cancelAndJoin()
+        state.value = WarpScanUiState(nodes = listOf(fresh), hasFreshNodes = true)
+        assertTrue(wait.isCancelled)
+    }
+
+    @Test fun homeBroadbandComesFirstThenPassingRttUntestedAndTimeouts() {
+        val dataCenter = VpnGateNode(score = 99999, google204Tested = true, google204Ms = 1)
+        val home = VpnGateNode(isResidential = true)
+        val jpHome = VpnGateNode(isJapanResidential = true, google204Tested = true, google204Ms = 130)
+        val labeled = VpnGateNode(ispLabel = "家庭宽带", google204Tested = true, google204Ms = 45)
+        val failed = home.copy(google204Tested = true)
+        assertEquals(listOf(labeled, jpHome, home, failed, dataCenter),
+            sortVpnGateNodes(listOf(dataCenter, failed, home, jpHome, labeled)))
+        assertFalse(dataCenter.isHomeBroadband)
+        assertTrue(labeled.isHomeBroadband)
+    }
+
+    @Test fun protonRegionExcludesEarlierPinAndEveryOtherRegion() {
+        assertEquals(listOf(jp2, jp), protonCandidates(listOf(jp, us, jp2, jp), us, "jp"))
+        assertEquals(emptyList<ProtonServerNode>(), protonCandidates(listOf(jp, us), us, "NL"))
+        assertEquals(listOf(jp, jp2), protonCandidates(listOf(jp2, jp, us), jp, "JP"))
+        assertEquals(us, protonCandidates(listOf(jp, us, jp2), null, "").first())
+    }
+
+    @Test fun regionSurvivesRequestSerializationEvenWhenCacheIsEmpty() {
+        val request = ChainProtonRequest(
+            warpConfig = WireGuardNativeConfig("", "", "", "", "", emptyList()),
+            account = ProtonGuestAccount(), candidates = emptyList(), exitCountry = "NL"
+        )
+        val json = JsonParser.parseString(Gson().toJson(request)).asJsonObject
+        assertEquals("NL", json["exitCountry"].asString)
+        assertEquals(0, json["candidates"].asJsonArray.size())
+    }
+}

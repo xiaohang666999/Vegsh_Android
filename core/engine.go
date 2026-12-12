@@ -1154,8 +1154,8 @@ func (e *VpnEngine) Stop() error {
 	e.assignedIP = ""
 	e.mu.Unlock()
 
-	// Cancel any in-flight handshake, probe, or scan immediately
-	CancelWarpScan()
+	// The app-scoped scanner has a separate lifetime. The next connection may
+	// already be waiting for its first peer while the old tunnel shuts down.
 	CancelWarpGoogleProbe()
 	if connectCancel != nil {
 		connectCancel()

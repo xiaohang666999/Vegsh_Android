@@ -10,7 +10,6 @@ import androidx.fragment.app.Fragment
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
-import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.vegsh.vpn.BuildConfig
 import com.vegsh.vpn.R
 import com.vegsh.vpn.data.MasqueAccount
@@ -23,12 +22,18 @@ import com.vegsh.vpn.data.ProxyMode
 import com.vegsh.vpn.data.UpdateChecker
 import com.vegsh.vpn.data.WarpAccount
 import com.vegsh.vpn.data.WarpRepository
+import com.vegsh.vpn.data.WarpScanCoordinator
 import com.vegsh.vpn.data.WarpTransportProtocol
+import com.vegsh.vpn.data.usesWarpNodes
 import com.vegsh.vpn.data.WireGuardNativeConfig
 import com.vegsh.vpn.databinding.FragmentHomeBinding
 import com.vegsh.vpn.vpn.ConnectionState
 import com.vegsh.vpn.vpn.VpnRuntimeSnapshot
 import com.vegsh.vpn.vpn.VpnRuntimeState
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -44,6 +49,7 @@ class HomeFragment : Fragment() {
     private lateinit var protonRepo: ProtonRepository
     private var isCheckingUpdate: Boolean = false
     private var isBusyProton: Boolean = false
+    private var guestWaitJob: Job? = null
     private var lastRenderedState: ConnectionState? = null
     private var lastRenderedExitNode: String? = null
 
@@ -70,11 +76,13 @@ class HomeFragment : Fragment() {
 
         binding.btnConnectContainer.setOnClickListener {
             val snap = VpnRuntimeState.snapshot.value
-            if (snap.state == ConnectionState.DISCONNECTED &&
+            if (guestWaitJob?.isActive == true) {
+                guestWaitJob?.cancel()
+            } else if ((snap.state == ConnectionState.DISCONNECTED || snap.state == ConnectionState.ERROR) &&
                 store.getProxyMode() == ProxyMode.CHAIN_WARP_PROTON &&
                 store.getProtonAccount()?.isValid != true
             ) {
-                registerProtonGuestAccount(connectAfter = true)
+                connectNewProtonGuest()
             } else {
                 (activity as? MainActivity)?.toggleVpnConnection()
             }
@@ -103,8 +111,15 @@ class HomeFragment : Fragment() {
 
         viewLifecycleOwner.lifecycleScope.launch {
             viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
-                VpnRuntimeState.snapshot.collect { snap ->
-                    renderRuntimeState(snap)
+                launch {
+                    VpnRuntimeState.snapshot.collect { snap -> renderRuntimeState(snap) }
+                }
+                launch {
+                    WarpScanCoordinator.state.map { it.isScanning to it.firstAvailable }
+                        .distinctUntilChanged().collect {
+                            refreshAccountCard()
+                            refreshTopologyAndPerApp()
+                        }
                 }
             }
         }
@@ -112,6 +127,7 @@ class HomeFragment : Fragment() {
 
     override fun onResume() {
         super.onResume()
+        syncModeRadioChecked(store.getProxyMode())
         syncProtocolToggle(store.getWarpProtocol())
         refreshAccountCard()
         refreshProtonCard(store.getProtonAccount(), store.getCachedProtonServers(), store.getSelectedProtonServer())
@@ -201,7 +217,7 @@ class HomeFragment : Fragment() {
                     Toast.makeText(requireContext(), "MASQUE 注册失败: ${err.message}", Toast.LENGTH_LONG).show()
                 }
             } else {
-                val res = warpRepo.registerAccount()
+                val res = warpRepo.registerAccount(force = true)
                 if (_binding == null) return@launch
                 binding.btnRegisterWarp.isEnabled = true
                 refreshAccountCard()
@@ -210,6 +226,35 @@ class HomeFragment : Fragment() {
                 }.onFailure { err ->
                     Toast.makeText(requireContext(), "注册失败: ${err.message}", Toast.LENGTH_LONG).show()
                 }
+            }
+        }
+    }
+
+    // The first guest login needs an Activity for Proton's verification dialog.
+    // Wait for the same first hop as the VPN service, rather than starting a second scan.
+    private fun connectNewProtonGuest() {
+        if (isBusyProton) return
+        if (!WarpScanCoordinator.state.value.isScanning ||
+            !store.getProxyMode().usesWarpNodes(store.getWarpProtocol())
+        ) {
+            registerProtonGuestAccount(connectAfter = true)
+            return
+        }
+        guestWaitJob = viewLifecycleOwner.lifecycleScope.launch {
+            binding.tvConnectLabel.text = "取消连接"
+            binding.tvStatusText.text = "等待可用的 WARP 节点…"
+            try {
+                WarpScanCoordinator.takeForConnection(store, warpRepo, requireFresh = true)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (err: IllegalStateException) {
+                Toast.makeText(requireContext(), err.message, Toast.LENGTH_LONG).show()
+                return@launch
+            } finally {
+                if (_binding != null) renderRuntimeState(VpnRuntimeState.snapshot.value)
+            }
+            if (store.getProxyMode() == ProxyMode.CHAIN_WARP_PROTON) {
+                registerProtonGuestAccount(connectAfter = true)
             }
         }
     }
@@ -234,9 +279,9 @@ class HomeFragment : Fragment() {
         if (isBusyProton && hvAttempt == 0) return
         setProtonButtonsBusy(true, regText = if (hvAttempt > 0) "提交验证…" else "注册中…")
         binding.tvProtonAccountInfo.text = if (hvAttempt > 0) {
-            "人机验证已通过，正在提交验证令牌完成 Proton 游客注册并拉取免费节点…"
+            "正在提交验证…"
         } else {
-            "正在本地生成密钥并经由 WARP 通道向 Proton 官方接口注册游客账号…"
+            "正在注册 Proton 游客账号…"
         }
 
         viewLifecycleOwner.lifecycleScope.launch {
@@ -262,7 +307,7 @@ class HomeFragment : Fragment() {
                     "Proton 游客注册成功$route，已获取 ${servers.size} 个免费节点",
                     Toast.LENGTH_SHORT
                 ).show()
-                if (connectAfter) {
+                if (connectAfter && store.getProxyMode() == ProxyMode.CHAIN_WARP_PROTON) {
                     (activity as? MainActivity)?.connectVpnNow()
                 }
             }.onFailure { err ->
@@ -290,7 +335,7 @@ class HomeFragment : Fragment() {
                                 store.getCachedProtonServers(),
                                 store.getSelectedProtonServer()
                             )
-                            binding.tvProtonAccountInfo.text = "已取消 Proton 人机验证，可随时点击「本地注册游客」重试。"
+                            binding.tvProtonAccountInfo.text = "已取消 Proton 验证"
                         }
                     )
                     return@onFailure
@@ -298,7 +343,7 @@ class HomeFragment : Fragment() {
 
                 setProtonButtonsBusy(false)
                 refreshProtonCard(store.getProtonAccount(), store.getCachedProtonServers(), store.getSelectedProtonServer())
-                binding.tvProtonAccountInfo.text = "注册失败：${err.message}\n提示：请先在「WARP 节点」页扫描可用低延迟节点后重试。"
+                binding.tvProtonAccountInfo.text = "注册失败：${err.message}"
                 Toast.makeText(
                     requireContext(),
                     "Proton 游客注册失败：${err.message}",
@@ -317,7 +362,7 @@ class HomeFragment : Fragment() {
             onCancelled()
             return
         }
-        binding.tvProtonAccountInfo.text = "Proton 要求完成人机验证，请在弹出的验证窗口中完成拼图/验证…"
+        binding.tvProtonAccountInfo.text = "等待 Proton 人机验证…"
         (childFragmentManager.findFragmentByTag(ProtonVerifyDialogFragment.TAG) as? ProtonVerifyDialogFragment)
             ?.dismissAllowingStateLoss()
 
@@ -333,6 +378,8 @@ class HomeFragment : Fragment() {
 
     private fun refreshAccountCard() {
         val proto = store.getWarpProtocol()
+        binding.btnRegisterWarp.isEnabled = proto == WarpTransportProtocol.MASQUE ||
+            !WarpScanCoordinator.state.value.isScanning
         if (proto == WarpTransportProtocol.MASQUE) {
             binding.tvWarpAccountTitle.text = "Cloudflare WARP MASQUE 账号"
             val account: MasqueAccount? = store.getMasqueAccount()
@@ -373,6 +420,11 @@ class HomeFragment : Fragment() {
         }
     }
 
+    private fun protonAutoLabel(): String {
+        val country = store.getProtonExitCountry()
+        return if (country.isBlank()) "自动选择" else "${ProtonRepository.countryDisplayName(country)} · 自动选择"
+    }
+
     private fun refreshProtonCard(
         account: ProtonGuestAccount?,
         servers: List<ProtonServerNode>,
@@ -381,7 +433,7 @@ class HomeFragment : Fragment() {
         if (account == null || !account.isValid) {
             binding.btnRegisterProton.text = "本地注册游客"
             binding.tvProtonAccountInfo.text =
-                "尚未注册 Proton VPN 游客账号，点击「本地注册游客」完成注册，或点击「去连接」前往出口连接页刷新节点。"
+                "尚未注册 Proton VPN 游客账号"
             return
         }
         binding.btnRegisterProton.text = "重新注册"
@@ -394,7 +446,7 @@ class HomeFragment : Fragment() {
         val selDesc = selected?.let {
             val city = it.city.takeIf { c -> c.isNotBlank() }?.let { c -> " $c" }.orEmpty()
             "${it.name} (${ProtonRepository.countryDisplayName(it.exitCountry)}$city · 负载 ${it.load}%)"
-        } ?: "自动选择最优免费节点"
+        } ?: protonAutoLabel()
 
         binding.tvProtonAccountInfo.text = buildString {
             appendLine("游客 UID: ${account.uid.take(18)}…")
@@ -416,19 +468,17 @@ class HomeFragment : Fragment() {
         val warpDesc = if (proto == WarpTransportProtocol.MASQUE) {
             store.getMasqueAccount()?.primaryEndpoint ?: "162.159.198.1:443"
         } else {
+            val scan = WarpScanCoordinator.state.value
             val autoLowest = store.isAutoLowestWarp()
-            val warpNodes = store.getWarpNodes()
-            val bestWarp = if (autoLowest) {
-                warpNodes.minByOrNull { it.rttMs }
-            } else {
-                store.getManualWarpNode() ?: warpNodes.minByOrNull { it.rttMs }
-            }
+            val first = if (scan.isScanning) scan.firstAvailable else store.getWarpNodes().firstOrNull()
+            val bestWarp = if (autoLowest) first else store.getManualWarpNode() ?: first
             when {
+                scan.isScanning && scan.firstAvailable == null -> "刷新中…"
                 bestWarp != null -> {
                     val region = bestWarp.regionDisplay.takeIf { it.isNotBlank() }?.let { "$it · " }.orEmpty()
                     "${bestWarp.address} ($region${bestWarp.rttMs}ms${if (autoLowest) " · 自动最低延迟" else ""})"
                 }
-                else -> "自动扫描最低延迟节点"
+                else -> "暂无可用节点"
             }
         }
 
@@ -440,7 +490,7 @@ class HomeFragment : Fragment() {
         val protonNode = store.getSelectedProtonServer()
         val protonDesc = protonNode?.let {
             "${it.name} · ${ProtonRepository.countryDisplayName(it.exitCountry)} (${it.displayEndpoint})"
-        } ?: "自动选择免费节点"
+        } ?: protonAutoLabel()
 
         binding.tvProtocolBadge.text = when (mode) {
             ProxyMode.WARP_DIRECT -> "当前协议 · $protoLabel"
@@ -525,7 +575,7 @@ class HomeFragment : Fragment() {
         isCheckingUpdate = true
         binding.btnCheckUpdateHome.isEnabled = false
         binding.btnCheckUpdateHome.text = "检查中…"
-        binding.tvHomeVersionInfo.text = "正在从 GitHub Releases 检查最新版本…"
+        binding.tvHomeVersionInfo.text = "正在检查更新…"
 
         viewLifecycleOwner.lifecycleScope.launch {
             val res = UpdateChecker.checkLatestRelease(BuildConfig.VERSION_NAME)
@@ -554,6 +604,8 @@ class HomeFragment : Fragment() {
     }
 
     override fun onDestroyView() {
+        guestWaitJob?.cancel()
+        guestWaitJob = null
         lastRenderedState = null
         lastRenderedExitNode = null
         super.onDestroyView()

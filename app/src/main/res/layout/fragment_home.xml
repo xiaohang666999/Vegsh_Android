@@ -80,7 +80,7 @@
                     android:layout_height="wrap_content"
                     android:layout_marginTop="14dp"
                     android:gravity="center"
-                    android:text="未连接 · 自动选择最低延迟 WARP 节点"
+                    android:text="未连接"
                     android:textColor="@color/text_secondary"
                     android:textSize="13sp" />
 
@@ -281,7 +281,7 @@
                         android:id="@+id/rbWarpDirect"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:text="WARP 直连（默认 · WireGuard 协议）"
+                        android:text="WARP 直连（WireGuard）"
                         android:textColor="@color/text_primary"
                         android:textSize="13sp" />
 
@@ -371,7 +371,7 @@
                     android:layout_marginTop="8dp"
                     android:fontFamily="monospace"
                     android:lineSpacingExtra="3dp"
-                    android:text="尚未注册 WARP 账号，点击上方按钮或直接点击连接自动注册。"
+                    android:text="尚未注册 WARP 账号"
                     android:textColor="@color/text_secondary"
                     android:textSize="12sp" />
             </LinearLayout>
@@ -442,7 +442,7 @@
                     android:layout_marginTop="8dp"
                     android:fontFamily="monospace"
                     android:lineSpacingExtra="3dp"
-                    android:text="尚未注册 Proton VPN 游客账号，点击上方按钮本地注册，或点击「去连接」前往出口连接页刷新节点。"
+                    android:text="尚未注册 Proton VPN 游客账号"
                     android:textColor="@color/text_secondary"
                     android:textSize="12sp" />
             </LinearLayout>
@@ -517,7 +517,7 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="6dp"
-                    android:text="当前版本：v1.2.2"
+                    android:text="当前版本：v1.2.4"
                     android:textColor="@color/text_muted"
                     android:textSize="11.5sp" />
             </LinearLayout>

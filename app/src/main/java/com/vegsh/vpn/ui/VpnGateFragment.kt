@@ -21,11 +21,11 @@ import com.vegsh.vpn.data.VpnGateNode
 import com.vegsh.vpn.data.VpnGateRepository
 import com.vegsh.vpn.data.VpnGateTestProgress
 import com.vegsh.vpn.data.WireGuardNativeConfig
+import com.vegsh.vpn.data.protonCandidates
+import com.vegsh.vpn.data.sortVpnGateNodes
 import com.vegsh.vpn.databinding.FragmentVpngateBinding
 import com.vegsh.vpn.databinding.ItemProtonNodeBinding
 import com.vegsh.vpn.databinding.ItemVpngateNodeBinding
-import com.vegsh.vpn.vpn.ConnectionState
-import com.vegsh.vpn.vpn.VpnRuntimeState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -77,14 +77,18 @@ class VpnGateFragment : Fragment() {
         setupProtonSection()
 
         // Load cached nodes while keeping both sections collapsed by default
-        allNodes = VpnGateRepository.sortNodesWith204Priority(store.getCachedVpnGateNodes())
+        allNodes = sortVpnGateNodes(store.getCachedVpnGateNodes())
         rebuildRegionChipsAndList()
         refreshSelectedBanner()
+        binding.tvVpnGateStatus.text = vpnGateSummary()
         setVpnGateExpanded(false)
 
         allProtonNodes = store.getCachedProtonServers()
+        selectedProtonCountryCode = savedInstanceState?.getString(STATE_PROTON_REGION)
+            ?: store.getProtonExitCountry().ifBlank { COUNTRY_ALL }
         rebuildProtonRegionChipsAndList()
         refreshSelectedProtonBanner()
+        binding.tvProtonStatus.text = protonSummary()
         setProtonExpanded(false)
 
         // If navigated here from Home Proton card "去连接", auto-refresh Proton and expand its list
@@ -191,6 +195,13 @@ class VpnGateFragment : Fragment() {
         binding.btnToggleVpnGate.text = if (isVpnGateExpanded) "收起$countSuffix" else "展开$countSuffix"
     }
 
+    private fun vpnGateSummary(): String {
+        if (allNodes.isEmpty()) return "暂无节点"
+        val residential = allNodes.count { it.isHomeBroadband }
+        val regions = allNodes.distinctBy { normalizeCountryKey(it) }.size
+        return "${allNodes.size} 个节点 · $residential 个家宽 · $regions 个地区"
+    }
+
     private fun refreshFromNetwork() {
         if (isLoading) return
         if (isTesting204) stop204Test()
@@ -201,27 +212,18 @@ class VpnGateFragment : Fragment() {
         binding.progressVpnGate.isIndeterminate = true
         binding.progressVpnGate.visibility = View.VISIBLE
 
-        val snap = VpnRuntimeState.snapshot.value
-        val viaActiveWarp = snap.state == ConnectionState.CONNECTED && snap.activeWarpEndpoint.isNotBlank()
-        binding.tvVpnGateStatus.text = if (viaActiveWarp) {
-            "正在直接通过当前连接的 WARP (${snap.activeWarpEndpoint}) 拉取全部 VPNGate 节点…"
-        } else {
-            "正在通过 WARP 隧道拉取全部国家/地区的 VPNGate 节点…"
-        }
+        binding.tvVpnGateStatus.text = "正在刷新 VPNGate…"
 
         viewLifecycleOwner.lifecycleScope.launch {
-            val res = repo.fetchNodes(probeJpNodes = false)
+            val res = repo.fetchNodes(probeJpNodes = true)
             isLoading = false
             if (_binding == null) return@launch
             binding.btnRefreshVpnGate.isEnabled = true
             binding.btnTest204.isEnabled = true
             binding.progressVpnGate.visibility = View.GONE
             res.onSuccess { fetchResult ->
-                val list = VpnGateRepository.sortNodesWith204Priority(fetchResult.nodes)
-                allNodes = list
-                val regionCount = list.map { normalizeCountryKey(it) }.distinct().size
-                binding.tvVpnGateStatus.text =
-                    "已通过 ${fetchResult.routeDesc} 获取 ${list.size} 个节点（覆盖 $regionCount 个国家/地区），可按国家筛选或点「延迟测试」"
+                allNodes = sortVpnGateNodes(fetchResult.nodes)
+                binding.tvVpnGateStatus.text = vpnGateSummary()
                 rebuildRegionChipsAndList()
                 // Auto-expand after clicking Refresh
                 setVpnGateExpanded(true)
@@ -256,16 +258,17 @@ class VpnGateFragment : Fragment() {
         binding.progressVpnGate.max = targets.size
         binding.progressVpnGate.progress = 0
         binding.progressVpnGate.visibility = View.VISIBLE
-        binding.tvVpnGateStatus.text = "正在通过 WARP 以 20 并发测试 ${targets.size} 个节点的 Google 204 连通性…"
+        binding.tvVpnGateStatus.text = "延迟测试 · 0/${targets.size}"
 
         testJob?.cancel()
-        testJob = viewLifecycleOwner.lifecycleScope.launch {
+        val uiScope = viewLifecycleOwner.lifecycleScope
+        testJob = uiScope.launch {
             val res = repo.testNodesGoogle204(
                 nodes = targets,
                 concurrency = 20
             ) { prog ->
-                viewLifecycleOwner.lifecycleScope.launch(Dispatchers.Main) {
-                    if (_binding == null) return@launch
+                uiScope.launch(Dispatchers.Main) update@{
+                    if (_binding == null) return@update
                     applyTestProgress(prog)
                 }
             }
@@ -278,9 +281,8 @@ class VpnGateFragment : Fragment() {
 
             res.onSuccess { finalProg ->
                 applyTestProgress(finalProg)
-                val route = finalProg.routeDesc.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()
                 binding.tvVpnGateStatus.text =
-                    "Google 204 并发测试完成$route：共测 ${finalProg.tested}/${finalProg.total} 个，${finalProg.passed} 个通过并已置顶排序"
+                    "延迟测试 · ${finalProg.tested}/${finalProg.total} · ${finalProg.passed} 个通过"
             }.onFailure { err ->
                 binding.tvVpnGateStatus.text = "延迟测试失败：${err.message}"
                 Toast.makeText(requireContext(), "延迟测试失败: ${err.message}", Toast.LENGTH_LONG).show()
@@ -290,7 +292,7 @@ class VpnGateFragment : Fragment() {
 
     private fun stop204Test() {
         repo.cancel204Test()
-        binding.tvVpnGateStatus.text = "已停止测试，当前已通过 Google 204 的节点已置顶"
+        binding.tvVpnGateStatus.text = "已停止测试"
     }
 
     private fun applyTestProgress(prog: VpnGateTestProgress) {
@@ -299,13 +301,13 @@ class VpnGateFragment : Fragment() {
             binding.progressVpnGate.max = prog.total
             binding.progressVpnGate.progress = prog.tested
         }
-        if (prog.phase.isNotBlank()) {
-            binding.tvVpnGateStatus.text = prog.phase
+        if (prog.testing) {
+            binding.tvVpnGateStatus.text = "延迟测试 · ${prog.tested}/${prog.total} · ${prog.passed} 个通过"
         }
         val results = prog.results.orEmpty()
         if (results.isNotEmpty()) {
             val map = results.associateBy { it.key }
-            allNodes = VpnGateRepository.sortNodesWith204Priority(
+            allNodes = sortVpnGateNodes(
                 allNodes.map { n ->
                     val r = map[n.nodeKey]
                     if (r != null) {
@@ -325,7 +327,7 @@ class VpnGateFragment : Fragment() {
         } else {
             allNodes.filter { normalizeCountryKey(it) == selectedCountryCode }
         }
-        return VpnGateRepository.sortNodesWith204Priority(base)
+        return sortVpnGateNodes(base)
     }
 
     private fun rebuildRegionChipsAndList() {
@@ -384,7 +386,8 @@ class VpnGateFragment : Fragment() {
             "当前未选择 VPNGate 出口节点"
         } else {
             val tagLatency = if (sel.passedGoogle204) " · ${sel.google204Ms}ms" else ""
-            "当前已选：${formatRegionLabel(sel)} · ${sel.displayEndpoint}$tagLatency"
+            val home = if (sel.isHomeBroadband) " · 家宽" else ""
+            "${localizedCountryName(normalizeCountryKey(sel), sel.countryLong)}$home · ${sel.displayEndpoint}$tagLatency"
         }
     }
 
@@ -393,26 +396,8 @@ class VpnGateFragment : Fragment() {
     // =========================================================================
 
     private fun setupProtonSection() {
-        protonAdapter = ProtonNodeAdapter(
-            onUseChain = { node ->
-                if (isTesting204) {
-                    stop204Test()
-                }
-                store.setSelectedProtonServer(node)
-                store.setProxyMode(ProxyMode.CHAIN_WARP_PROTON)
-                refreshSelectedProtonBanner()
-                protonAdapter.setSelected(node)
-                Toast.makeText(
-                    requireContext(),
-                    "正在启动链式代理 (WARP → Proton ${node.name})…",
-                    Toast.LENGTH_SHORT
-                ).show()
-                (activity as? MainActivity)?.apply {
-                    navigateToHome()
-                    connectVpnNow()
-                }
-            }
-        )
+        protonAdapter = ProtonNodeAdapter { node -> connectProton(node) }
+        binding.btnConnectProtonRegion.setOnClickListener { connectProton() }
 
         binding.rvProtonNodes.layoutManager = LinearLayoutManager(requireContext())
         binding.rvProtonNodes.adapter = protonAdapter
@@ -446,6 +431,37 @@ class VpnGateFragment : Fragment() {
         }
     }
 
+    private fun connectProton(node: ProtonServerNode? = null) {
+        if (isLoadingProton) return
+        val country = selectedProtonCountryCode.takeUnless { it == COUNTRY_ALL }.orEmpty()
+        if (node == null && filteredProtonNodes().isEmpty()) return
+        if (isTesting204) stop204Test()
+        store.selectProtonExit(country, node)
+        (activity as? MainActivity)?.apply {
+            navigateToHome()
+            connectVpnNow()
+        }
+    }
+
+    private fun protonSummary(): String {
+        if (allProtonNodes.isEmpty()) return "暂无节点"
+        val regions = allProtonNodes.map { it.countryCode }.filter { it.isNotEmpty() }.distinct().size
+        return "${allProtonNodes.size} 个免费节点 · $regions 个地区"
+    }
+
+    private fun updateRegionButton() {
+        val code = selectedProtonCountryCode
+        val count = filteredProtonNodes().size
+        binding.btnConnectProtonRegion.apply {
+            isEnabled = !isLoadingProton && count > 0
+            text = when {
+                code == COUNTRY_ALL -> "自动连接"
+                count == 0 -> "${localizedCountryName(code, code)} · 暂无节点"
+                else -> "连接 · ${localizedCountryName(code, code)}"
+            }
+        }
+    }
+
     private fun setProtonExpanded(expanded: Boolean) {
         isProtonExpanded = expanded
         val count = filteredProtonNodes().size
@@ -469,6 +485,7 @@ class VpnGateFragment : Fragment() {
     ) {
         if (isLoadingProton && hvAttempt == 0) return
         isLoadingProton = true
+        updateRegionButton()
         binding.btnRefreshProton.isEnabled = false
         binding.btnRefreshProton.text = if (hvAttempt > 0) "验证中…" else "刷新中…"
         binding.progressProton.isIndeterminate = true
@@ -476,9 +493,9 @@ class VpnGateFragment : Fragment() {
 
         val hasAccount = store.getProtonAccount()?.isValid == true
         binding.tvProtonStatus.text = when {
-            hvAttempt > 0 -> "人机验证已通过，正在拉取 Proton 免费节点列表…"
-            hasAccount -> "正在经由 WARP 通道刷新 Proton 免费节点与 WireGuard 证书…"
-            else -> "尚未注册 Proton 游客账号，正在经由 WARP 通道自动注册并获取免费节点…"
+            hvAttempt > 0 -> "正在刷新 Proton 节点…"
+            hasAccount -> "正在刷新 Proton 节点…"
+            else -> "正在注册 Proton 游客账号…"
         }
 
         viewLifecycleOwner.lifecycleScope.launch {
@@ -509,7 +526,7 @@ class VpnGateFragment : Fragment() {
                 return@launch
             }
 
-            res.onSuccess { resp ->
+            res.onSuccess {
                 isLoadingProton = false
                 binding.btnRefreshProton.isEnabled = true
                 binding.btnRefreshProton.text = "刷新"
@@ -521,10 +538,7 @@ class VpnGateFragment : Fragment() {
                 // Auto-expand Proton node list after refresh
                 setProtonExpanded(true)
 
-                val regionCount = allProtonNodes.map { normalizeProtonCountry(it) }.distinct().size
-                val route = resp.routeDesc.takeIf { it.isNotBlank() }?.let { "经由 $it " }.orEmpty()
-                binding.tvProtonStatus.text =
-                    "已${route}获取 ${allProtonNodes.size} 个 Proton 免费节点（覆盖 $regionCount 个国家/地区），点击节点「链式使用」即可连接"
+                binding.tvProtonStatus.text = protonSummary()
                 binding.scrollExitConnections.post {
                     _binding?.let { b ->
                         b.scrollExitConnections.smoothScrollTo(0, b.cardProtonHeader.top)
@@ -555,7 +569,8 @@ class VpnGateFragment : Fragment() {
                             binding.btnRefreshProton.isEnabled = true
                             binding.btnRefreshProton.text = "刷新"
                             binding.progressProton.visibility = View.GONE
-                            binding.tvProtonStatus.text = "已取消 Proton 人机验证，可随时点击「刷新」重试。"
+                            updateRegionButton()
+                            binding.tvProtonStatus.text = "已取消验证"
                         }
                     )
                     return@onFailure
@@ -565,7 +580,8 @@ class VpnGateFragment : Fragment() {
                 binding.btnRefreshProton.isEnabled = true
                 binding.btnRefreshProton.text = "刷新"
                 binding.progressProton.visibility = View.GONE
-                binding.tvProtonStatus.text = "刷新 Proton 失败：${err.message}"
+                updateRegionButton()
+                binding.tvProtonStatus.text = "刷新失败：${err.message}"
                 Toast.makeText(requireContext(), "刷新 Proton 节点失败: ${err.message}", Toast.LENGTH_LONG).show()
             }
         }
@@ -580,7 +596,7 @@ class VpnGateFragment : Fragment() {
             onCancelled()
             return
         }
-        binding.tvProtonStatus.text = "Proton 要求完成人机验证，请在弹出窗口中完成验证…"
+        binding.tvProtonStatus.text = "等待 Proton 人机验证…"
         (childFragmentManager.findFragmentByTag(ProtonVerifyDialogFragment.TAG) as? ProtonVerifyDialogFragment)
             ?.dismissAllowingStateLoss()
 
@@ -594,27 +610,19 @@ class VpnGateFragment : Fragment() {
         dialog.show(childFragmentManager, ProtonVerifyDialogFragment.TAG)
     }
 
-    private fun filteredProtonNodes(): List<ProtonServerNode> {
-        val base = if (selectedProtonCountryCode == COUNTRY_ALL) {
-            allProtonNodes
-        } else {
-            allProtonNodes.filter { normalizeProtonCountry(it) == selectedProtonCountryCode }
-        }
-        return base.sortedWith(compareBy<ProtonServerNode> { it.load }.thenBy { it.name })
-    }
+    private fun filteredProtonNodes(): List<ProtonServerNode> = protonCandidates(
+        allProtonNodes, selected = null,
+        country = selectedProtonCountryCode.takeUnless { it == COUNTRY_ALL }.orEmpty()
+    )
 
     private fun rebuildProtonRegionChipsAndList() {
         val group = binding.chipGroupProtonRegion
-        val grouped = allProtonNodes.groupBy { normalizeProtonCountry(it) }
-            .entries
+        val grouped = allProtonNodes.filter { it.countryCode.isNotBlank() }
+            .groupBy { it.countryCode }.entries
             .sortedWith(
                 compareByDescending<Map.Entry<String, List<ProtonServerNode>>> { it.value.size }
                     .thenBy { it.key }
             )
-
-        if (selectedProtonCountryCode != COUNTRY_ALL && grouped.none { it.key == selectedProtonCountryCode }) {
-            selectedProtonCountryCode = COUNTRY_ALL
-        }
 
         isRebuildingProtonChips = true
         try {
@@ -627,6 +635,12 @@ class VpnGateFragment : Fragment() {
                     selectedProtonCountryCode == COUNTRY_ALL
                 )
             )
+            // Keep a temporarily unavailable region selected, never silently change it to All.
+            val current = selectedProtonCountryCode
+            if (current != COUNTRY_ALL && grouped.none { it.key == current }) {
+                val label = "${localizedCountryName(current, current)} (0)"
+                group.addView(createRegionChip(group, current, label, true))
+            }
             for ((code, nodes) in grouped) {
                 val label = "${localizedCountryName(code, code)} (${nodes.size})"
                 group.addView(createRegionChip(group, code, label, selectedProtonCountryCode == code))
@@ -636,6 +650,10 @@ class VpnGateFragment : Fragment() {
         }
 
         applyProtonListOnly()
+        group.post {
+            val chip = group.findViewById<Chip>(group.checkedChipId) ?: return@post
+            _binding?.scrollProtonRegionFilter?.scrollTo(chip.left, 0)
+        }
     }
 
     private fun applyProtonListOnly() {
@@ -643,12 +661,14 @@ class VpnGateFragment : Fragment() {
         protonAdapter.submitList(list, store.getSelectedProtonServer())
         binding.rvProtonNodes.visibility = if (isProtonExpanded && list.isNotEmpty()) View.VISIBLE else View.GONE
         updateProtonToggleButtonText(list.size)
+        updateRegionButton()
     }
 
     private fun refreshSelectedProtonBanner() {
         val sel = store.getSelectedProtonServer()
+        val country = store.getProtonExitCountry()
         binding.tvSelectedProton.text = if (sel == null) {
-            "当前未选择 Proton 出口节点"
+            if (country.isBlank()) "自动选择" else "${localizedCountryName(country, country)} · 自动选择"
         } else {
             val city = sel.city.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
             "当前已选：${sel.name} (${ProtonRepository.countryDisplayName(sel.exitCountry)}$city) · 负载 ${sel.load}%"
@@ -670,6 +690,11 @@ class VpnGateFragment : Fragment() {
         chip.text = label
         chip.isChecked = checked
         return chip
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString(STATE_PROTON_REGION, selectedProtonCountryCode)
     }
 
     override fun onDestroyView() {
@@ -802,11 +827,6 @@ class VpnGateFragment : Fragment() {
             notifyDataSetChanged()
         }
 
-        fun setSelected(sel: ProtonServerNode?) {
-            selected = sel
-            notifyDataSetChanged()
-        }
-
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH {
             val b = ItemProtonNodeBinding.inflate(LayoutInflater.from(parent.context), parent, false)
             return VH(b)
@@ -849,6 +869,7 @@ class VpnGateFragment : Fragment() {
 
     companion object {
         private const val COUNTRY_ALL = "__ALL__"
+        private const val STATE_PROTON_REGION = "proton_region"
 
         private val COUNTRY_CN_NAMES = mapOf(
             "JP" to "日本",
@@ -913,10 +934,6 @@ class VpnGateFragment : Fragment() {
             if (shortCode.isNotBlank()) return shortCode
             val longName = node.countryLong.trim()
             return if (longName.isNotBlank()) longName else "OTHER"
-        }
-
-        private fun normalizeProtonCountry(node: ProtonServerNode): String {
-            return node.exitCountry.trim().uppercase(Locale.US).ifBlank { "OTHER" }
         }
 
         private fun localizedCountryName(code: String, countryLong: String): String {
