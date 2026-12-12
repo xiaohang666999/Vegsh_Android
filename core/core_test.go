@@ -4,8 +4,10 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"net"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/crypto/curve25519"
 )
@@ -35,15 +37,37 @@ func TestWarpScannerBuildPacketAndDeduplicate(t *testing.T) {
 	}
 	t.Logf("Built valid 148-byte WireGuard Noise_IKpsk2 initiation packet, senderIdx=%d", senderIdx)
 
-	// Quick live scan of 8 IPs across 2 ports
+	// Use a single local peer, so the test is deterministic even offline.
+	peer, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	port := peer.LocalAddr().(*net.UDPAddr).Port
+	_ = peer.SetDeadline(time.Now().Add(3 * time.Second))
+	go func() {
+		var in [256]byte
+		for {
+			n, from, err := peer.ReadFromUDP(in[:])
+			if err != nil {
+				return
+			}
+			if n != 148 {
+				continue
+			}
+			var response [92]byte
+			response[0] = 2
+			copy(response[8:12], in[4:8])
+			_, _ = peer.WriteToUDP(response[:], from)
+		}
+	}()
 	req := WarpScanRequest{
 		PrivateKey:    base64.StdEncoding.EncodeToString(priv[:]),
 		PeerPublicKey: warpDefaultPeerPublicKey,
-		CIDRs:         []string{"162.159.192.0/24"},
-		Ports:         []int{2408, 500, 1701, 4500},
-		Concurrency:   8,
-		TimeoutMs:     800,
-		MaxIPs:        8,
+		CIDRs:         []string{"127.0.0.0/30", "127.0.0.0/30"},
+		Ports:         []int{port, port},
+		Concurrency:   2,
+		TimeoutMs:     500,
 	}
 	reqBytes, _ := json.Marshal(req)
 	resJSON := RunWarpScan(string(reqBytes))
@@ -51,6 +75,9 @@ func TestWarpScannerBuildPacketAndDeduplicate(t *testing.T) {
 	var prog WarpScanProgress
 	if err := json.Unmarshal([]byte(resJSON), &prog); err != nil {
 		t.Fatalf("unmarshal scan result: %v", err)
+	}
+	if prog.Scanning || len(prog.Nodes) != 1 || prog.Nodes[0].IP != "127.0.0.1" || prog.Nodes[0].Port != port {
+		t.Fatalf("unexpected scan result: %+v", prog)
 	}
 	seenIPs := map[string]bool{}
 	for _, n := range prog.Nodes {
@@ -246,6 +273,3 @@ func TestTunnelMuxFlowKeySymmetry(t *testing.T) {
 		t.Fatalf("expected non-matching downlink packet to bypass mux")
 	}
 }
-
-
-

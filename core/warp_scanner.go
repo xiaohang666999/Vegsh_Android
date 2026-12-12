@@ -849,7 +849,6 @@ func RunWarpScan(reqJSON string) string {
 	scanCancel = cancel
 	scanMu.Unlock()
 
-	scanActive.Store(true)
 	scanTotal.Store(int64(len(ips)))
 	scanDone.Store(0)
 	scanFoundCount.Store(0)
@@ -859,6 +858,7 @@ func RunWarpScan(reqJSON string) string {
 	scanFoundMu.Lock()
 	scanFoundList = nil
 	scanFoundMu.Unlock()
+	scanActive.Store(true)
 
 	defer func() {
 		scanActive.Store(false)

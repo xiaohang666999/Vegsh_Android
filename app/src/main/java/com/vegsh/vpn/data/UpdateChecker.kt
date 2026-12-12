@@ -278,8 +278,8 @@ object UpdateChecker {
                     expectedBytes = result.apkSizeBytes,
                     onCallCreated = { call -> activeCall = call },
                     onProgress = { downloaded, total ->
-                        downloadScope.launch {
-                            if (!dialog.isShowing) return@launch
+                        downloadScope.launch updateProgress@{
+                            if (!dialog.isShowing) return@updateProgress
                             if (total > 0L) {
                                 val pct = ((downloaded * 100L) / total).toInt().coerceIn(0, 100)
                                 progressBar.isIndeterminate = false

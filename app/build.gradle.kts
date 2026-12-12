@@ -11,8 +11,8 @@ android {
         applicationId = "com.vegsh.vpn"
         minSdk = 24
         targetSdk = 34
-        versionCode = 24
-        versionName = "1.2.3"
+        versionCode = 25
+        versionName = "1.2.4"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
@@ -24,9 +24,9 @@ android {
             val ks = rootProject.file("vegsh-release.jks")
             if (ks.exists()) {
                 storeFile = ks
-                storePassword = "vegsh_release_store_2026"
-                keyAlias = "vegsh"
-                keyPassword = "vegsh_release_store_2026"
+                storePassword = System.getenv("VEGSH_STORE_PASSWORD")
+                keyAlias = System.getenv("VEGSH_KEY_ALIAS") ?: "vegsh"
+                keyPassword = System.getenv("VEGSH_KEY_PASSWORD") ?: storePassword
             }
         }
     }
@@ -71,6 +71,7 @@ android {
 }
 
 dependencies {
+    testImplementation("junit:junit:4.13.2")
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("com.google.android.material:material:1.12.0")

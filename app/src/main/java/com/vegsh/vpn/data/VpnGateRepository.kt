@@ -16,8 +16,7 @@ class VpnGateRepository(
 ) {
 
     /**
-     * Fetches VPNGate nodes, resolves Japanese PTR (rDNS) via 1.1.1.1, and probes live
-     * TCP reachability for Japan residential broadband nodes.
+     * Fetches VPNGate nodes with residential metadata from the operator and PTR record.
      *
      * Routing strategy:
      * 1. When WARP is currently connected: ALWAYS fetch directly through the currently
@@ -30,7 +29,7 @@ class VpnGateRepository(
      *    WARP node (auto-registering if needed), falling back to direct network if WARP
      *    cannot be reached.
      */
-    suspend fun fetchNodes(probeJpNodes: Boolean = false): Result<VpnGateFetchResult> =
+    suspend fun fetchNodes(probeJpNodes: Boolean = true): Result<VpnGateFetchResult> =
         withContext(Dispatchers.IO) {
             if (!NativeVpnCore.loaded) {
                 return@withContext Result.failure(IllegalStateException("内置 VPN 内核未加载，无法获取 VPNGate 节点"))
@@ -194,7 +193,7 @@ class VpnGateRepository(
     /**
      * Tests VPNGate nodes in parallel (default 20 workers) by actually establishing OpenVPN
      * through WARP and requesting Google's generate_204 endpoint inside each tunnel.
-     * Passing nodes are sorted to the front by lowest Google 204 RTT.
+     * Passing nodes are sorted by RTT within each connection type.
      */
     suspend fun testNodesGoogle204(
         nodes: List<VpnGateNode>,
@@ -284,7 +283,7 @@ class VpnGateRepository(
         }
 
         val resultMap = finalProg.results.orEmpty().associateBy { it.key }
-        val updatedCache = sortNodesWith204Priority(
+        val updatedCache = sortVpnGateNodes(
             store.getCachedVpnGateNodes().map { n ->
                 val r = resultMap[n.nodeKey]
                 if (r != null) {
@@ -303,17 +302,5 @@ class VpnGateRepository(
 
     fun cancel204Test() {
         NativeVpnCore.cancelVpnGateTest()
-    }
-
-    companion object {
-        fun sortNodesWith204Priority(nodes: List<VpnGateNode>): List<VpnGateNode> {
-            return nodes.sortedWith(
-                compareByDescending<VpnGateNode> { it.passedGoogle204 }
-                    .thenBy { if (it.passedGoogle204) it.google204Ms else Long.MAX_VALUE }
-                    .thenByDescending { !it.google204Tested } // untested above confirmed-failed
-                    .thenBy { if (it.liveRttMs > 0) it.liveRttMs else Long.MAX_VALUE }
-                    .thenByDescending { it.score }
-            )
-        }
     }
 }

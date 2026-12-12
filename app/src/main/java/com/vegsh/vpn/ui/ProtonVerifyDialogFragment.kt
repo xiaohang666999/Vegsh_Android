@@ -183,7 +183,7 @@ class ProtonVerifyDialogFragment : DialogFragment() {
             ) {
                 if (request?.isForMainFrame == true) {
                     val desc = error?.description?.toString().orEmpty().ifBlank { "网络连接异常" }
-                    showErrorState("验证页面加载失败：$desc\n请点击下方重试（如使用 WARP，请确认 WARP 节点可用）。")
+                    showErrorState("验证页面加载失败：$desc")
                 }
             }
         }
@@ -206,7 +206,7 @@ class ProtonVerifyDialogFragment : DialogFragment() {
             return
         }
 
-        tvSubtitle?.text = "正在建立本地 WARP 网页代理（确保国内可正常打开验证页）…"
+        tvSubtitle?.text = "正在连接 WARP…"
         viewLifecycleOwner.lifecycleScope.launch {
             val proxyResp = withContext(Dispatchers.IO) {
                 NativeVpnCore.startWarpWebProxyParsed(
@@ -231,7 +231,7 @@ class ProtonVerifyDialogFragment : DialogFragment() {
                         ProxyController.getInstance().setProxyOverride(proxyConfig, executor) {
                             if (!isAdded || view == null) return@setProxyOverride
                             proxyOverrideApplied = true
-                            tvSubtitle?.text = "已通过 $route 加载 · 请完成下方人机验证，完成后自动继续注册"
+                            tvSubtitle?.text = "验证通道：$route"
                             webView?.loadUrl(verifyUrl)
                         }
                     } catch (t: Throwable) {
@@ -276,7 +276,7 @@ class ProtonVerifyDialogFragment : DialogFragment() {
                     val solvedToken = payload?.get("token")?.asString.orEmpty().trim()
                     val solvedType = payload?.get("type")?.asString.orEmpty().trim().ifBlank { "captcha" }
                     if (solvedToken.isNotBlank() && completed.compareAndSet(false, true)) {
-                        tvSubtitle?.text = "人机验证已通过，正在自动完成注册…"
+                        tvSubtitle?.text = "验证通过 · 注册中…"
                         val cb = onVerified
                         val hostAct = activity
                         val needStopProxy = proxyStarted

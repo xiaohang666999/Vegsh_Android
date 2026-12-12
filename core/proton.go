@@ -123,7 +123,24 @@ type ChainProtonRequest struct {
 	MasqueConfig  MasqueConfig       `json:"masqueConfig,omitempty"`
 	Account       ProtonGuestAccount `json:"account"`
 	Candidates    []ProtonServerNode `json:"candidates"`
+	ExitCountry   string             `json:"exitCountry,omitempty"`
 	PingTimeoutMs int                `json:"pingTimeoutMs"`
+}
+
+// Filter both cached candidates and lists fetched inside the tunnel. Keep the
+// original list intact so a refresh can still populate every region in the UI.
+func protonServersInRegion(nodes []ProtonServerNode, country string) []ProtonServerNode {
+	country = strings.TrimSpace(country)
+	if country == "" {
+		return nodes
+	}
+	var filtered []ProtonServerNode
+	for _, node := range nodes {
+		if strings.EqualFold(strings.TrimSpace(node.ExitCountry), country) {
+			filtered = append(filtered, node)
+		}
+	}
+	return filtered
 }
 
 type ChainProtonResponse struct {
@@ -1294,7 +1311,7 @@ func (e *VpnEngine) PrepareChainWarpProton(reqJSON string) string {
 	acc := req.Account
 	var updatedAcc *ProtonGuestAccount
 	var updatedServers []ProtonServerNode
-	candidates := append([]ProtonServerNode(nil), req.Candidates...)
+	candidates := protonServersInRegion(req.Candidates, req.ExitCountry)
 
 	now := time.Now().Unix()
 	needRegister := acc.UID == "" || acc.AccessToken == "" || acc.WGPrivateKeyBase64 == ""
@@ -1338,13 +1355,16 @@ func (e *VpnEngine) PrepareChainWarpProton(reqJSON string) string {
 				return marshalResp(ChainProtonResponse{Error: serr.Error()})
 			}
 			updatedServers = svs
-			candidates = svs
+			candidates = protonServersInRegion(svs, req.ExitCountry)
 		}
 	}
 
 	if len(candidates) == 0 {
 		cleanupPending(dev)
-		msg := "未获取到可用的 Proton VPN 免费节点"
+		msg := "暂无可用的 Proton VPN 节点"
+		if req.ExitCountry != "" {
+			msg = fmt.Sprintf("Proton %s 暂无可用节点", req.ExitCountry)
+		}
 		e.setFailed(myID, msg)
 		return marshalResp(ChainProtonResponse{Error: msg})
 	}
@@ -1407,7 +1427,7 @@ func (e *VpnEngine) PrepareChainWarpProton(reqJSON string) string {
 	}
 
 	cleanupPending(dev)
-	msg := fmt.Sprintf("尝试了 %d 个 Proton 免费节点均未能连通（%s）", maxTry, lastErr)
+	msg := fmt.Sprintf("Proton 连接失败：%d 个节点不可用（%s）", maxTry, lastErr)
 	e.setFailed(myID, msg)
 	return marshalResp(ChainProtonResponse{Error: msg, TriedCount: maxTry})
 }

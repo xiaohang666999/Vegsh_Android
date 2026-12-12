@@ -13,7 +13,7 @@ mkdir -p "$OUT_BASE/arm64-v8a"
 GOOS=android GOARCH=arm64 CGO_ENABLED=1 \
   CC="$NDK_TOOLCHAIN/aarch64-linux-android24-clang" \
   GOMAXPROCS=2 \
-  go build -buildmode=c-shared -trimpath -ldflags="-s -w" \
+  go build -buildmode=c-shared -trimpath -ldflags="-s -w -extldflags=-Wl,-z,max-page-size=16384" \
   -o "$OUT_BASE/arm64-v8a/libvegshcore.so" .
 rm -f "$OUT_BASE/arm64-v8a/libvegshcore.h"
 
@@ -22,7 +22,7 @@ mkdir -p "$OUT_BASE/armeabi-v7a"
 GOOS=android GOARCH=arm GOARM=7 CGO_ENABLED=1 \
   CC="$NDK_TOOLCHAIN/armv7a-linux-androideabi24-clang" \
   GOMAXPROCS=2 \
-  go build -buildmode=c-shared -trimpath -ldflags="-s -w" \
+  go build -buildmode=c-shared -trimpath -ldflags="-s -w -extldflags=-Wl,-z,max-page-size=16384" \
   -o "$OUT_BASE/armeabi-v7a/libvegshcore.so" .
 rm -f "$OUT_BASE/armeabi-v7a/libvegshcore.h"
 

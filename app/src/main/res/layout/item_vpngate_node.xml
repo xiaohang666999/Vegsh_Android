@@ -33,6 +33,21 @@
                 android:textStyle="bold" />
 
             <TextView
+                android:id="@+id/tvVgResidentialBadge"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="6dp"
+                android:background="@drawable/bg_residential_badge"
+                android:layout_marginEnd="6dp"
+                android:paddingHorizontal="7dp"
+                android:paddingVertical="2dp"
+                android:text="家宽"
+                android:textColor="@color/accent_primary"
+                android:textSize="11sp"
+                android:textStyle="bold"
+                android:visibility="gone" />
+
+            <TextView
                 android:id="@+id/tvVg204Badge"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
@@ -62,20 +77,6 @@
                 android:text="60.138.10.206:1239 (TCP)"
                 android:textColor="@color/accent_secondary"
                 android:textSize="12sp" />
-
-            <TextView
-                android:id="@+id/tvVgResidentialBadge"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginStart="6dp"
-                android:background="@drawable/bg_residential_badge"
-                android:paddingHorizontal="5dp"
-                android:paddingVertical="1dp"
-                android:text="家宽"
-                android:textColor="@color/accent_primary"
-                android:textSize="10sp"
-                android:textStyle="bold"
-                android:visibility="gone" />
 
             <TextView
                 android:id="@+id/tvVgHostName"

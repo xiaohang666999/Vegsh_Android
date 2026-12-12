@@ -13,6 +13,8 @@ import androidx.fragment.app.Fragment
 import com.vegsh.vpn.R
 import com.vegsh.vpn.data.PrefsStore
 import com.vegsh.vpn.data.UpdateChecker
+import com.vegsh.vpn.data.WarpScanCoordinator
+import com.vegsh.vpn.data.usesWarpNodes
 import com.vegsh.vpn.databinding.ActivityMainBinding
 import com.vegsh.vpn.vpn.ConnectionState
 import com.vegsh.vpn.vpn.VegshVpnService
@@ -24,11 +26,15 @@ class MainActivity : AppCompatActivity() {
     lateinit var prefsStore: PrefsStore
         private set
 
+    private var waitingForFreshWarp = false
+
     private val vpnPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode == RESULT_OK) {
             startVegshService()
+        } else {
+            waitingForFreshWarp = false
         }
     }
 
@@ -44,6 +50,8 @@ class MainActivity : AppCompatActivity() {
         setContentView(binding.root)
 
         prefsStore = PrefsStore(this)
+        waitingForFreshWarp = savedInstanceState?.getBoolean(VegshVpnService.EXTRA_FRESH_WARP) == true
+        WarpScanCoordinator.onAppLaunch(prefsStore, restoring = savedInstanceState != null)
         requestNotificationPermissionIfNeeded()
 
         if (savedInstanceState == null) {
@@ -75,6 +83,18 @@ class MainActivity : AppCompatActivity() {
                 else -> false
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (intent.action == Intent.ACTION_MAIN && intent.hasCategory(Intent.CATEGORY_LAUNCHER)) {
+            WarpScanCoordinator.onAppLaunch(prefsStore, restoring = false)
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putBoolean(VegshVpnService.EXTRA_FRESH_WARP, waitingForFreshWarp)
+        super.onSaveInstanceState(outState)
     }
 
     override fun onStart() {
@@ -118,6 +138,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     fun connectVpnNow() {
+        // The permission dialog may outlive the entire scan, including an empty result.
+        waitingForFreshWarp = prefsStore.getProxyMode().usesWarpNodes(prefsStore.getWarpProtocol()) &&
+            WarpScanCoordinator.state.value.isScanning
         val prepareIntent = VpnService.prepare(this)
         if (prepareIntent != null) {
             vpnPermissionLauncher.launch(prepareIntent)
@@ -141,7 +164,9 @@ class MainActivity : AppCompatActivity() {
     private fun startVegshService() {
         val intent = Intent(this, VegshVpnService::class.java).apply {
             action = VegshVpnService.ACTION_START
+            putExtra(VegshVpnService.EXTRA_FRESH_WARP, waitingForFreshWarp)
         }
+        waitingForFreshWarp = false
         ContextCompat.startForegroundService(this, intent)
     }
 
