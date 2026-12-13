@@ -10,7 +10,7 @@ import kotlinx.coroutines.withContext
 class ProtonHumanVerificationException(
     val challenge: ProtonHumanVerificationChallenge,
     val routeDesc: String,
-    val warpConfigUsed: WireGuardNativeConfig?,
+    val routeHint: WarpRouteHint?,
     val requireActiveWarp: Boolean
 ) : IllegalStateException(
     challenge.errorMessage.ifBlank { "Proton 要求完成人机验证 (Code 9001)" }
@@ -26,7 +26,7 @@ class ProtonRepository(private val store: PrefsStore) {
         hvType: String = "",
         pendingUid: String = "",
         pendingToken: String = "",
-        preferredWarpConfig: WireGuardNativeConfig? = null,
+        preferredRoute: WarpRouteHint? = null,
         requireActiveWarp: Boolean = false
     ): Result<ProtonGuestResponse> =
         withContext(Dispatchers.IO) {
@@ -38,7 +38,7 @@ class ProtonRepository(private val store: PrefsStore) {
                     hvType = hvType,
                     pendingUid = pendingUid,
                     pendingToken = pendingToken,
-                    preferredWarpConfig = preferredWarpConfig,
+                    preferredRoute = preferredRoute,
                     requireActiveWarp = requireActiveWarp
                 )
             }
@@ -50,7 +50,7 @@ class ProtonRepository(private val store: PrefsStore) {
         hvType: String = "",
         pendingUid: String = "",
         pendingToken: String = "",
-        preferredWarpConfig: WireGuardNativeConfig? = null,
+        preferredRoute: WarpRouteHint? = null,
         requireActiveWarp: Boolean = false
     ): Result<ProtonGuestResponse> =
         withContext(Dispatchers.IO) {
@@ -62,7 +62,7 @@ class ProtonRepository(private val store: PrefsStore) {
                     hvType = hvType,
                     pendingUid = pendingUid,
                     pendingToken = pendingToken,
-                    preferredWarpConfig = preferredWarpConfig,
+                    preferredRoute = preferredRoute,
                     requireActiveWarp = requireActiveWarp
                 )
             }
@@ -75,14 +75,16 @@ class ProtonRepository(private val store: PrefsStore) {
         hvType: String,
         pendingUid: String,
         pendingToken: String,
-        preferredWarpConfig: WireGuardNativeConfig?,
+        preferredRoute: WarpRouteHint?,
         requireActiveWarp: Boolean
     ): ProtonGuestResponse {
-        // A refresh and a human-verification retry share the current WARP hop.
-        // Never give an active request the primary private key as a fallback.
+        val protocol = store.getWarpProtocol()
         val snap = VpnRuntimeState.snapshot.value
         val active = requireActiveWarp || snap.hasActiveWarp
-        check(active || snap.allowsTemporaryWarp) { "VPN 连接切换中" }
+        check(if (active) snap.hasActiveWarp else snap.allowsTemporaryWarp) { "VPN 连接已变更" }
+        check(preferredRoute == null || preferredRoute.isMasque == (protocol == WarpTransportProtocol.MASQUE)) {
+            "WARP 协议已变更，请重新验证"
+        }
         val request = ProtonGuestRequest(
             useWarp = true,
             preferActiveTunnel = active,
@@ -94,48 +96,68 @@ class ProtonRepository(private val store: PrefsStore) {
             pendingSessionUid = pendingUid,
             pendingSessionToken = pendingToken
         )
-
-        val configs: List<WireGuardNativeConfig?> = when {
-            active -> listOf(null)
-            preferredWarpConfig != null -> listOf(preferredWarpConfig)
-            else -> {
-                if (WarpScanCoordinator.state.value.isScanning) {
-                    WarpScanCoordinator.state.awaitFreshWarpNode()
-                }
-                val account = store.getWarpAccount() ?: warpRepo.registerAccount().getOrNull()
-                if (account == null) listOf(null) // Offline, no usable WARP account.
-                else collectCandidateWarpEndpoints().map { toNativeConfig(account, it) }
+        if (active) {
+            val resp = NativeVpnCore.registerOrRefreshProtonGuestParsed(request)
+            currentCoroutineContext().ensureActive()
+            return finishRequest(resp, null, true)
+        }
+        if (protocol == WarpTransportProtocol.MASQUE) {
+            val resp = warpRepo.withTemporaryMasque(preferredRoute) { config ->
+                NativeVpnCore.registerOrRefreshProtonGuestParsed(request.copy(masqueConfig = config))
             }
+            val hint = resp.masque?.let { WarpRouteHint(it.endpoint, it.transport) }
+            if (resp.humanVerification != null) check(hint?.isMasque == true) { "缺少 MASQUE 验证端点" }
+            return finishRequest(resp, hint, false)
+        }
+
+        if (WarpScanCoordinator.state.value.isScanning && preferredRoute == null) {
+            WarpScanCoordinator.state.awaitFreshWarpNode()
+        }
+        val account = store.getWarpAccount() ?: warpRepo.registerAccount().getOrNull()
+        val configs: List<WireGuardNativeConfig?> = when {
+            preferredRoute != null -> listOf(checkNotNull(account) { "WARP 账号已失效" }.forRequest(preferredRoute.endpoint))
+            account == null -> listOf(null)
+            else -> collectCandidateWarpEndpoints(protocol).map { account.forRequest(it) }
         }
         var lastError = ""
         for (config in configs) {
             currentCoroutineContext().ensureActive()
-            check(active || VpnRuntimeState.snapshot.value.allowsTemporaryWarp) { "VPN 连接已变更" }
+            check(store.getWarpProtocol() == protocol && VpnRuntimeState.snapshot.value.allowsTemporaryWarp) { "VPN 连接已变更" }
             val req = request.copy(
-                useWarp = active || config != null,
+                useWarp = config != null,
                 warpConfig = config,
                 timeoutSec = when {
-                    active || preferredWarpConfig != null -> 45
+                    preferredRoute != null -> 45
                     config != null -> 35
                     else -> 30
                 }
             )
             val resp = NativeVpnCore.registerOrRefreshProtonGuestParsed(req)
             currentCoroutineContext().ensureActive()
-            check(active || VpnRuntimeState.snapshot.value.allowsTemporaryWarp) { "VPN 连接已变更" }
-            resp.humanVerification?.takeIf { it.token.isNotBlank() }?.let { ch ->
-                throw ProtonHumanVerificationException(
-                    challenge = ch,
-                    routeDesc = resp.routeDesc,
-                    warpConfigUsed = config,
-                    requireActiveWarp = active
-                )
+            check(VpnRuntimeState.snapshot.value.allowsTemporaryWarp) { "VPN 连接已变更" }
+            if (resp.ok || resp.humanVerification != null) {
+                return finishRequest(resp, config?.let { WarpRouteHint(it.endpoint) }, false)
             }
-            if (resp.ok && resp.account != null) return persistAndReturn(resp)
-            val routeHint = resp.routeDesc.takeIf { it.isNotBlank() }?.let { " [$it]" }.orEmpty()
-            lastError = "${resp.error.ifBlank { "Proton VPN 游客注册失败" }}$routeHint"
+            lastError = responseError(resp)
         }
         throw IllegalStateException(lastError.ifBlank { "通过 WARP 注册 Proton 游客账号失败" })
+    }
+
+    private fun responseError(resp: ProtonGuestResponse): String {
+        val route = resp.routeDesc.takeIf { it.isNotBlank() }?.let { " [$it]" }.orEmpty()
+        return "${resp.error.ifBlank { "Proton VPN 游客注册失败" }}$route"
+    }
+
+    private fun finishRequest(
+        resp: ProtonGuestResponse,
+        hint: WarpRouteHint?,
+        active: Boolean
+    ): ProtonGuestResponse {
+        resp.humanVerification?.takeIf { it.token.isNotBlank() }?.let { challenge ->
+            throw ProtonHumanVerificationException(challenge, resp.routeDesc, hint, active)
+        }
+        check(resp.ok && resp.account != null) { responseError(resp) }
+        return persistAndReturn(resp)
     }
 
     private fun persistAndReturn(resp: ProtonGuestResponse): ProtonGuestResponse {
@@ -154,30 +176,18 @@ class ProtonRepository(private val store: PrefsStore) {
         return resp
     }
 
-    private fun toNativeConfig(account: WarpAccount, endpointAddr: String): WireGuardNativeConfig {
-        return WireGuardNativeConfig(
-            privateKey = account.privateKey,
-            peerPublicKey = account.peerPublicKey,
-            endpoint = endpointAddr,
-            addressV4 = account.addressV4.ifBlank { "172.16.0.2" },
-            addressV6 = account.addressV6,
-            reserved = account.reserved,
-            mtu = 1280
-        )
-    }
-
-    private suspend fun collectCandidateWarpEndpoints(): List<String> {
+    private suspend fun collectCandidateWarpEndpoints(protocol: WarpTransportProtocol): List<String> {
         val result = LinkedHashSet<String>()
-        if (!store.isAutoLowestWarp()) {
-            store.getManualWarpNode()?.let { result.add(it.address) }
+        if (!store.isAutoLowestWarp(protocol)) {
+            store.getManualWarpNode(protocol)?.let { result.add(it.address) }
         }
-        val cached = store.getWarpNodes().sortedBy { if (it.rttMs > 0) it.rttMs else Long.MAX_VALUE }
+        val cached = store.getWarpNodes(protocol).sortedBy { if (it.rttMs > 0) it.rttMs else Long.MAX_VALUE }
         cached.take(3).forEach { result.add(it.address) }
 
         if (result.isEmpty()) {
             WarpScanCoordinator.takeForConnection(store, warpRepo, requireFresh = false)
-                ?.let { result.add(it.address) }
-            store.getWarpNodes().take(3).forEach { result.add(it.address) }
+                ?.takeIf(protocol::accepts)?.let { result.add(it.address) }
+            store.getWarpNodes(protocol).take(3).forEach { result.add(it.address) }
         }
         if (result.size < 2) {
             result.add("162.159.192.1:2408")

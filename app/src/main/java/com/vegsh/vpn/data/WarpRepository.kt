@@ -21,7 +21,6 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import java.util.concurrent.atomic.AtomicLong
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
@@ -36,6 +35,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 private val nativeScans = WarpScanRunner()
 
@@ -60,6 +60,8 @@ class WarpRepository(private val store: PrefsStore) {
     private companion object {
         val accountLock = Mutex()
         val helperLock = Mutex()
+        val masqueLock = Mutex()
+        val registrationIds = AtomicLong()
         val client by lazy {
             OkHttpClient.Builder()
                 .connectTimeout(15, TimeUnit.SECONDS)
@@ -83,33 +85,94 @@ class WarpRepository(private val store: PrefsStore) {
         registerAccountInternal().onSuccess { store.saveWarpAccount(it) }
     }
 
-    /**
-     * Registers a new Cloudflare WARP MASQUE device account (ECDSA P-256 + tunnel_type=masque)
-     * through the native Go kernel and persists it.
-     */
-    suspend fun registerMasqueAccount(): Result<MasqueAccount> = withContext(Dispatchers.IO) {
-        val resp = NativeVpnCore.registerMasqueAccountParsed()
-        if (!resp.ok || resp.privateKey.isBlank() || resp.endpointPublicKey.isBlank()) {
-            return@withContext Result.failure(
-                IllegalStateException(resp.error.ifBlank { "MASQUE 官方接口注册失败" })
-            )
+    suspend fun registerMasqueAccount(
+        force: Boolean = false,
+        helper: Boolean = false,
+        rejectedKey: String? = null
+    ): Result<MasqueAccount> = masqueLock.withLock {
+        val primary = if (helper) store.getMasqueAccount()?.privateKey else null
+        val cached = store.getMasqueAccount(helper)
+        if (!force && cached != null && cached.privateKey != rejectedKey && cached.privateKey != primary) {
+            return@withLock Result.success(cached)
         }
-        val ports = resp.ports?.filter { it > 0 }.orEmpty().ifEmpty {
-            listOf(443, 8443, 4443, 500, 4500)
+        val resp = withContext(Dispatchers.IO) {
+            val id = registrationIds.incrementAndGet()
+            suspendCancellableCoroutine<MasqueRegisterResponse> { waiting ->
+                waiting.invokeOnCancellation {
+                    if (NativeVpnCore.loaded) NativeVpnCore.cancelMasqueRegistration(id)
+                }
+                waiting.resumeWith(runCatching { NativeVpnCore.registerMasqueAccountParsed(id) })
+            }
+        }
+        currentCoroutineContext().ensureActive()
+        if (!resp.ok || resp.privateKey.isBlank() || resp.privateKey == primary || resp.endpointPublicKey.isBlank()) {
+            return@withLock Result.failure(IllegalStateException(resp.error.ifBlank { "MASQUE 官方接口注册失败" }))
         }
         val account = MasqueAccount(
             deviceId = resp.deviceId,
             token = resp.token,
             privateKey = resp.privateKey,
             endpointPublicKey = resp.endpointPublicKey,
-            endpointV4 = resp.endpointV4.ifBlank { "162.159.198.1" },
-            ports = ports,
+            endpointV4 = resp.endpointV4.ifBlank { MASQUE_V4 },
+            endpointV6 = resp.endpointV6,
+            endpointH2V4 = resp.endpointH2V4,
+            endpointH2V6 = resp.endpointH2V6,
+            ports = resp.ports.orEmpty().filter { it in 1..65535 }.distinct().ifEmpty { MASQUE_PORTS },
             addressV4 = resp.addressV4.ifBlank { "172.16.0.2" },
             addressV6 = resp.addressV6,
             registeredAt = System.currentTimeMillis()
         )
-        store.saveMasqueAccount(account)
+        store.saveMasqueAccount(account, helper)
         Result.success(account)
+    }
+
+    // Retry an explicit credential rejection once. Concurrent callers reuse the
+    // replacement instead of repeatedly invalidating a working device.
+    private suspend fun <T : MasqueResult> withMasqueAccount(
+        helper: Boolean,
+        request: suspend (MasqueAccount) -> T
+    ): T {
+        val account = registerMasqueAccount(helper = helper).getOrThrow()
+        val response = request(account)
+        currentCoroutineContext().ensureActive()
+        if (!response.authRejected) return response
+        val replacement = registerMasqueAccount(helper = helper, rejectedKey = account.privateKey).getOrThrow()
+        currentCoroutineContext().ensureActive()
+        return request(replacement)
+    }
+
+    internal suspend fun <T : MasqueResult> withMasqueConfig(
+        fresh: WarpEndpoint? = null,
+        preferred: WarpRouteHint? = null,
+        request: suspend (MasqueNativeConfig) -> T
+    ): T = withMasqueAccount(helper = false) { account ->
+        currentCoroutineContext().ensureActive()
+        check(store.getWarpProtocol() == WarpTransportProtocol.MASQUE) { "WARP 协议已更改" }
+        val config = preferred?.masqueConfig(account) ?: run {
+            val protocol = WarpTransportProtocol.MASQUE
+            val manual = if (store.isAutoLowestWarp(protocol)) null else store.getManualWarpNode(protocol)
+            val candidates = masqueCandidates(account, store.masqueFilter(), store.getWarpNodes(protocol), manual, fresh)
+            account.configFor(candidates)
+        }
+        request(config)
+    }
+
+    internal suspend fun <T : MasqueResult> withTemporaryMasque(
+        preferred: WarpRouteHint? = null,
+        request: suspend (MasqueNativeConfig) -> T
+    ): T {
+        check(VpnRuntimeState.snapshot.value.allowsTemporaryWarp) { "VPN 连接切换中" }
+        val fresh = if (preferred == null && WarpScanCoordinator.state.value.isScanning) {
+            WarpScanCoordinator.takeForConnection(store, this, requireFresh = true)
+        } else null
+        val url = store.activeConnectivityUrl().orEmpty()
+        val result = withMasqueConfig(fresh, preferred) { config ->
+            check(VpnRuntimeState.snapshot.value.allowsTemporaryWarp) { "VPN 连接已变更" }
+            request(config.copy(connectivityUrl = url))
+        }
+        currentCoroutineContext().ensureActive()
+        check(VpnRuntimeState.snapshot.value.allowsTemporaryWarp) { "VPN 连接已变更" }
+        return result
     }
 
     /** Explicit scans on a live tunnel must use a distinct key, never a primary fallback. */
@@ -257,72 +320,91 @@ class WarpRepository(private val store: PrefsStore) {
         }
     }
 
-    /**
-     * Scans Cloudflare WARP WireGuard endpoints (including all verified 8.x.x.x subnets
-     * and 162.159.x / 188.114.x subnets) using real WireGuard Noise_IKpsk2 handshake
-     * packets. Guarantees at most ONE reachable port per unique IP and detects real PoP region.
-     */
+    private suspend fun runScan(
+        req: WarpScanRequest,
+        onProgress: (WarpScanProgress) -> Unit
+    ): WarpScanProgress {
+        val updates = WarpScanUpdates()
+        return nativeScans.run(
+            poll = {
+                val delta = NativeVpnCore.getScanProgressParsed(updates.revision)
+                updates.accept(delta)?.let(onProgress)
+            },
+            pollDelayMs = updates::delayMs,
+            cancelNative = NativeVpnCore::cancelWarpScan
+        ) { id ->
+            NativeVpnCore.scanWarpEndpointsParsed(req.copy(scanId = id))
+        }
+    }
+
     suspend fun scanEndpoints(
         fullScan: Boolean,
-        scope: String = "all",
+        scope: String = store.getWarpScanScope(),
         persistResult: Boolean = true,
         verifyGoogle: Boolean = store.isConnectivityCheckEnabled(),
+        protocol: WarpTransportProtocol = store.getWarpProtocol(),
         onProgress: (WarpScanProgress) -> Unit
     ): Result<List<WarpEndpoint>> = withContext(Dispatchers.IO) {
         try {
             check(NativeVpnCore.loaded) { "VPN 内核未加载" }
             val active = VpnRuntimeState.snapshot.value
-            val account = if (active.hasActiveWarp) {
-                getOrRegisterHelperAccount().getOrThrow()
+            val url = store.getConnectivityUrl()
+            val finalResult = if (protocol == WarpTransportProtocol.MASQUE) {
+                val filter = store.masqueFilter().copy(scope = scope)
+                withMasqueAccount(helper = active.hasActiveWarp) { account ->
+                    val targets = masqueScanNodes(account, filter, fullScan)
+                    val req = WarpScanRequest(
+                        privateKey = "",
+                        peerPublicKey = "",
+                        reserved = emptyList(),
+                        masqueConfig = account.configFor(targets),
+                        scope = scope,
+                        fastPorts = !fullScan,
+                        verifyGoogle = verifyGoogle,
+                        connectivityUrl = url
+                    )
+                    runScan(req, onProgress)
+                }
             } else {
-                registerAccount().getOrThrow()
-            }
-
-            val maxIps = when {
-                fullScan -> if (scope == "ipv6") 300 else 0
-                scope == "only_8x" -> 160
-                scope == "ipv6" -> 140
-                scope == "dual" -> 210
-                else -> 180
-            }
-
-            val req = WarpScanRequest(
-                privateKey = account.privateKey,
-                peerPublicKey = account.peerPublicKey,
-                addressV4 = account.addressV4.ifBlank { "172.16.0.2" },
-                reserved = account.reserved,
-                scope = scope,
-                fastPorts = !fullScan,
-                probeColo = true,
-                verifyGoogle = verifyGoogle,
-                connectivityUrl = store.getConnectivityUrl(),
-                verifyConcurrency = if (fullScan) 14 else 12,
-                verifyTimeoutMs = 3800,
-                concurrency = if (fullScan) 40 else 32,
-                timeoutMs = if (fullScan) 1050 else 1200,
-                maxIps = maxIps
-            )
-
-            val updates = WarpScanUpdates()
-            val finalResult = nativeScans.run(
-                poll = {
-                    val delta = NativeVpnCore.getScanProgressParsed(updates.revision)
-                    updates.accept(delta)?.let(onProgress)
-                },
-                pollDelayMs = updates::delayMs,
-                cancelNative = NativeVpnCore::cancelWarpScan
-            ) { id ->
-                NativeVpnCore.scanWarpEndpointsParsed(req.copy(scanId = id))
+                val account = if (active.hasActiveWarp) {
+                    getOrRegisterHelperAccount().getOrThrow()
+                } else {
+                    registerAccount().getOrThrow()
+                }
+                val maxIps = when {
+                    fullScan -> if (scope == "ipv6") 300 else 0
+                    scope == "only_8x" -> 160
+                    scope == "ipv6" -> 140
+                    scope == "dual" -> 210
+                    else -> 180
+                }
+                val req = WarpScanRequest(
+                    privateKey = account.privateKey,
+                    peerPublicKey = account.peerPublicKey,
+                    addressV4 = account.addressV4.ifBlank { "172.16.0.2" },
+                    reserved = account.reserved,
+                    scope = scope,
+                    fastPorts = !fullScan,
+                    probeColo = true,
+                    verifyGoogle = verifyGoogle,
+                    connectivityUrl = url,
+                    verifyConcurrency = if (fullScan) 14 else 12,
+                    verifyTimeoutMs = 3800,
+                    concurrency = if (fullScan) 40 else 32,
+                    timeoutMs = if (fullScan) 1050 else 1200,
+                    maxIps = maxIps
+                )
+                runScan(req, onProgress)
             }
             currentCoroutineContext().ensureActive()
-
+            check(finalResult.error.isBlank()) { finalResult.error }
             val nodes = finalResult.nodes.orEmpty()
-
+            check(nodes.all(protocol::accepts)) { "WARP 扫描结果的协议不匹配" }
             if (persistResult && nodes.isNotEmpty()) {
                 withContext(Dispatchers.Main.immediate) {
-                    if (!WarpScanCoordinator.state.value.isScanning) {
-                        store.saveWarpNodes(nodes)
-                        WarpScanCoordinator.syncExternalNodes(nodes)
+                    if (!WarpScanCoordinator.state.value.isScanning && protocol == store.getWarpProtocol()) {
+                        store.saveWarpNodes(nodes, protocol)
+                        WarpScanCoordinator.syncExternalNodes(nodes, protocol)
                     }
                 }
             }
@@ -361,7 +443,7 @@ object WarpScanCoordinator {
     private val scanGeneration = AtomicLong(0L)
     private var activeJob: Job? = null
     private var preScanNodes: List<WarpEndpoint> = emptyList()
-    private var initializedFromPrefs = false
+    private var loadedProtocol: WarpTransportProtocol? = null
     private var launched = false
 
     var lastScrollPosition: Int = 0
@@ -380,16 +462,47 @@ object WarpScanCoordinator {
     }
 
     fun ensureLoaded(store: PrefsStore) {
-        if (initializedFromPrefs) return
-        initializedFromPrefs = true
-        syncExternalNodes(store.getWarpNodes())
+        val protocol = store.getWarpProtocol()
+        if (loadedProtocol == protocol) return
+        if (loadedProtocol != null && loadedProtocol != WarpTransportProtocol.MASQUE &&
+            protocol != WarpTransportProtocol.MASQUE
+        ) {
+            loadedProtocol = protocol
+            return
+        }
+        stopScan(store, state.value.nodes)
+        reloadNodes(store)
     }
 
-    fun syncExternalNodes(nodes: List<WarpEndpoint>) {
-        val clean = nodes.distinctBy { it.ip }
-        if (clean.isEmpty() || _state.value.isScanning) return
-        initializedFromPrefs = true
-        _state.value = WarpScanUiState(nodes = clean, summaryText = summary(clean))
+    fun reloadNodes(store: PrefsStore) {
+        if (_state.value.isScanning) return
+        val protocol = store.getWarpProtocol()
+        saveScrollPosition(0, 0)
+        syncExternalNodes(store.getWarpNodes(protocol), protocol)
+    }
+
+    internal fun syncExternalNodes(nodes: List<WarpEndpoint>, protocol: WarpTransportProtocol) {
+        if (_state.value.isScanning) return
+        val clean = nodes.filter(protocol::accepts).distinctBy { it.nodeKey }
+        loadedProtocol = protocol
+        _state.value = WarpScanUiState(
+            nodes = clean,
+            summaryText = if (clean.isNotEmpty()) summary(clean) else ""
+        )
+    }
+
+    fun changeProtocol(store: PrefsStore, protocol: WarpTransportProtocol) {
+        val previous = store.getWarpProtocol()
+        if (previous == protocol) return
+        val changesPeers = previous == WarpTransportProtocol.MASQUE || protocol == WarpTransportProtocol.MASQUE
+        if (changesPeers) stopScan(store, state.value.nodes)
+        store.setWarpProtocol(protocol)
+        ensureLoaded(store)
+        if (changesPeers && state.value.nodes.isEmpty() &&
+            VpnRuntimeState.snapshot.value.state.allowsWarpRefresh(automatic = true)
+        ) {
+            startScan(store, WarpRepository(store), fullScan = false, scope = store.getWarpScanScope())
+        }
     }
 
     fun onAppLaunch(store: PrefsStore, restoring: Boolean) {
@@ -412,6 +525,7 @@ object WarpScanCoordinator {
     private fun beginScan(store: PrefsStore, warpRepo: WarpRepository, fullScan: Boolean, scope: String) {
         ensureLoaded(store)
         if (_state.value.isScanning) return
+        val protocol = store.getWarpProtocol()
         store.setWarpScanScope(scope)
         val verifyGoogle = store.isConnectivityCheckEnabled()
         val gen = scanGeneration.incrementAndGet()
@@ -426,6 +540,7 @@ object WarpScanCoordinator {
                 fullScan = fullScan,
                 scope = scope,
                 persistResult = false,
+                protocol = protocol,
                 verifyGoogle = verifyGoogle
             ) { progress ->
                 if (!progress.scanning) return@scanEndpoints
@@ -435,10 +550,12 @@ object WarpScanCoordinator {
                     val scanned = progress.scanned.toInt().coerceIn(0, total)
                     // The native list contains only completed checks, not raw handshake counts.
                     val nodes = progress.nodes.orEmpty()
+                    if (nodes.isNotEmpty() && !protocol.accepts(nodes.first())) return@progressUpdate
                     // Make the first result available to offline list requests. Only
                     // save again on completion or stop, not on each progress tick.
-                    if (nodes.isNotEmpty() && !_state.value.hasFreshNodes) store.saveWarpNodes(nodes)
+                    if (nodes.isNotEmpty() && !_state.value.hasFreshNodes) store.saveWarpNodes(nodes, protocol)
                     val label = when (progress.phase) {
+                        "masque" -> "MASQUE $scanned/$total"
                         "verifying_google" -> "验证连通性"
                         "detecting_region" -> "识别地区"
                         else -> "扫描 $scanned/$total"
@@ -457,7 +574,7 @@ object WarpScanCoordinator {
             activeJob = null
             val current = _state.value
             val fresh = result.getOrNull().orEmpty().ifEmpty { current.nodes }
-            if (fresh.isNotEmpty()) store.saveWarpNodes(fresh)
+            if (fresh.isNotEmpty()) store.saveWarpNodes(fresh, protocol)
             val message = when {
                 fresh.isNotEmpty() -> summary(fresh)
                 result.isFailure -> "刷新失败：${result.exceptionOrNull()?.message}"
@@ -487,6 +604,8 @@ object WarpScanCoordinator {
         if (!serviceRequest && !VpnRuntimeState.snapshot.value.allowsTemporaryWarp) {
             throw IllegalStateException("VPN 连接已变更")
         }
+        ensureLoaded(store)
+        val protocol = store.getWarpProtocol()
         if (!state.value.isScanning && !requireFresh && store.getWarpNodes().isEmpty() &&
             (store.isAutoLowestWarp() || store.getManualWarpNode() == null)
         ) {
@@ -494,7 +613,8 @@ object WarpScanCoordinator {
             beginScan(store, repo, fullScan = false, scope = store.getWarpScanScope())
         }
         val first = if (requireFresh || state.value.isScanning) state.awaitFreshWarpNode() else null
-        stopForConnection(store, reusePeer = true)
+        check(protocol == store.getWarpProtocol() && (first == null || protocol.accepts(first))) { "WARP 协议已更改" }
+        stopForConnection(store, reusePeer = protocol != WarpTransportProtocol.MASQUE)
         first
     }
 
@@ -518,8 +638,11 @@ object WarpScanCoordinator {
         scanGeneration.incrementAndGet()
         activeJob?.cancel()
         activeJob = null
-        val fresh = if (current.hasFreshNodes) displayedNodes.ifEmpty { current.nodes } else emptyList()
-        if (fresh.isNotEmpty()) store.saveWarpNodes(fresh)
+        val protocol = loadedProtocol ?: store.getWarpProtocol()
+        val fresh = if (current.hasFreshNodes) {
+            displayedNodes.filter(protocol::accepts).ifEmpty { current.nodes }
+        } else emptyList()
+        if (fresh.isNotEmpty()) store.saveWarpNodes(fresh, protocol)
         _state.value = current.copy(
             isScanning = false,
             nodes = fresh.ifEmpty { preScanNodes },
@@ -533,6 +656,8 @@ object WarpScanCoordinator {
         preScanNodes = emptyList()
     }
 
-    private fun summary(nodes: List<WarpEndpoint>): String =
-        "${nodes.size} 个节点 · 最低 ${nodes.minOf { it.rttMs }} ms"
+    private fun summary(nodes: List<WarpEndpoint>): String {
+        val label = if (nodes.first().isMasque) "MASQUE · " else ""
+        return "$label${nodes.size} 个节点 · 最低 ${nodes.minOf { it.rttMs }} ms"
+    }
 }

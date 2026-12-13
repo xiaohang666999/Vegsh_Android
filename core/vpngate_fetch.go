@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -17,6 +18,7 @@ import (
 )
 
 type VpnGateFetchRequest struct {
+	MasqueConfig       *MasqueConfig   `json:"masqueConfig,omitempty"`
 	UseWarp            bool            `json:"useWarp"`
 	PreferActiveTunnel bool            `json:"preferActiveTunnel"`
 	WarpConfig         WireGuardConfig `json:"warpConfig"`
@@ -48,11 +50,12 @@ type VpnGateNodeJSON struct {
 }
 
 type VpnGateFetchResponse struct {
-	Nodes     []VpnGateNodeJSON `json:"nodes"`
-	ViaWarp   bool              `json:"viaWarp"`
-	WarpEp    string            `json:"warpEndpoint,omitempty"`
-	RouteDesc string            `json:"routeDesc,omitempty"`
-	Error     string            `json:"error,omitempty"`
+	AuthRejected bool              `json:"authRejected,omitempty"`
+	Nodes        []VpnGateNodeJSON `json:"nodes"`
+	ViaWarp      bool              `json:"viaWarp"`
+	WarpEp       string            `json:"warpEndpoint,omitempty"`
+	RouteDesc    string            `json:"routeDesc,omitempty"`
+	Error        string            `json:"error,omitempty"`
 }
 
 var jpResPatterns = []struct {
@@ -133,13 +136,13 @@ func FetchVpnGateNodes(reqJSON string) string {
 
 	var dialFn func(ctx context.Context, network, addr string) (net.Conn, error)
 	var resolver *net.Resolver
-	usedWarp := req.UseWarp || req.PreferActiveTunnel
+	usedWarp := req.UseWarp || req.PreferActiveTunnel || req.MasqueConfig != nil
 	usedEndpoint := ""
 	routeDesc := "直连网络"
 	if usedWarp {
-		route, err := globalEngine.warpForRequest(ctx, cancel, req.PreferActiveTunnel, &req.WarpConfig)
+		route, err := globalEngine.warpForRequest(ctx, cancel, req.PreferActiveTunnel, &req.WarpConfig, req.MasqueConfig)
 		if err != nil {
-			return marshalVpnGateResp(VpnGateFetchResponse{Error: err.Error()})
+			return marshalVpnGateResp(VpnGateFetchResponse{Error: err.Error(), AuthRejected: errors.Is(err, errMasqueCredentials)})
 		}
 		defer route.close()
 		dialFn, resolver = route.net.DialContext, makeNetstackDNSResolver(route.net)
@@ -198,7 +201,7 @@ func FetchVpnGateNodes(reqJSON string) string {
 			lastErr = err
 			continue
 		}
-		hreq.Header.Set("User-Agent", "vegsh/1.2.5 Android")
+		hreq.Header.Set("User-Agent", "vegsh/1.2.6 Android")
 		resp, err := httpClient.Do(hreq)
 		if err != nil {
 			lastErr = err

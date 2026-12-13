@@ -1,6 +1,7 @@
 package com.vegsh.vpn.vpn
 
 import com.vegsh.vpn.data.ProxyMode
+import com.vegsh.vpn.data.WarpTransportProtocol
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -21,6 +22,8 @@ data class VpnRuntimeSnapshot(
     val statusMessage: String = "未连接",
     val mode: ProxyMode = ProxyMode.WARP_DIRECT,
     val activeWarpEndpoint: String = "",
+    val activeWarpProtocol: WarpTransportProtocol? = null,
+    val activeMasqueTransport: String = "",
     val activeWarpRttMs: Long = -1L,
     val activeExitNode: String = "",
     val assignedIp: String = "",

@@ -12,7 +12,6 @@ import (
 
 	"golang.org/x/crypto/curve25519"
 	"golang.zx2c4.com/wireguard/device"
-	"golang.zx2c4.com/wireguard/tun/netstack"
 )
 
 const (
@@ -147,7 +146,7 @@ func measureProtonRegions(parent context.Context, trials []protonTrial, probe pr
 // Measure one round trip to the actual Proton WireGuard endpoint, not a TCP
 // port guessed to be open, a local ping or the RTT to the WARP entry. Both
 // WG/AWG and MASQUE provide this same first-hop netstack. No direct fallback.
-func newProtonRegionProbe(warpNet *netstack.Net, privateKey string) protonRegionProbe {
+func newProtonRegionProbe(warpNet probeDialer, privateKey string) protonRegionProbe {
 	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(privateKey))
 	if warpNet == nil || err != nil || len(raw) != 32 {
 		return nil

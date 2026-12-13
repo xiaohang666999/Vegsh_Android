@@ -54,7 +54,7 @@ class WarpScanRunnerTest {
         val gson = Gson()
         val requests = listOf(
             ProtonGuestRequest(preferActiveTunnel = true),
-            WarpWebProxyRequest(preferActiveTunnel = true),
+            WarpWebProxyRequest(id = 1L, preferActiveTunnel = true),
             VpnGateFetchRequest(preferActiveTunnel = true),
             VpnGateTestRequest(preferActiveTunnel = true)
         )
@@ -62,6 +62,7 @@ class WarpScanRunnerTest {
             val json = JsonParser.parseString(gson.toJson(request)).asJsonObject
             assertTrue(json["preferActiveTunnel"].asBoolean)
             assertFalse(json.has("warpConfig"))
+            assertFalse(json.has("masqueConfig"))
             assertFalse(json.has("reusedPrimaryKey"))
         }
     }
@@ -179,6 +180,19 @@ class WarpScanRunnerTest {
         assertSame(merged.nodes, updates.accept(tick)!!.nodes)
         assertNull(updates.accept(first))
         assertNull(updates.accept(tick.copy(scanning = false)))
+    }
+
+    @Test fun masqueProgressMergesByAddressPortAndTransport() {
+        val updates = WarpScanUpdates()
+        val a = WarpEndpoint("192.0.2.1", 443, 24, transport = MASQUE_H2)
+        val b = a.copy(transport = MASQUE_H3)
+        val c = b.copy(port = 4443)
+        val first = WarpScanProgress(scanning = true, found = 2, revision = 2, nodes = listOf(a, c))
+        updates.accept(first)
+        assertEquals(listOf(a, b, c), updates.accept(first.copy(found = 3, revision = 3, nodes = listOf(b)))!!.nodes)
+        val labeled = b.copy(colo = "SIN")
+        val enriched = updates.accept(first.copy(found = 3, revision = 4, nodes = listOf(labeled)))!!
+        assertEquals(listOf(a, labeled, c), enriched.nodes)
     }
 
     @Test fun freshResultIsNotInferredFromHandshakeCountsOrGaps() {

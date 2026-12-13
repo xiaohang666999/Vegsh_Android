@@ -14,6 +14,7 @@ import com.vegsh.vpn.R
 import com.vegsh.vpn.data.PrefsStore
 import com.vegsh.vpn.data.UpdateChecker
 import com.vegsh.vpn.data.WarpScanCoordinator
+import com.vegsh.vpn.data.WarpTransportProtocol
 import com.vegsh.vpn.data.usesWarpNodes
 import com.vegsh.vpn.databinding.ActivityMainBinding
 import com.vegsh.vpn.vpn.ConnectionState
@@ -65,7 +66,8 @@ class MainActivity : AppCompatActivity() {
                     true
                 }
                 R.id.nav_warp -> {
-                    switchFragment(WarpNodesFragment(), "WARP 节点", null)
+                    val title = if (prefsStore.getWarpProtocol() == WarpTransportProtocol.MASQUE) "MASQUE 节点" else "WARP 节点"
+                    switchFragment(WarpNodesFragment(), title, null)
                     true
                 }
                 R.id.nav_vpngate -> {
@@ -139,7 +141,7 @@ class MainActivity : AppCompatActivity() {
 
     fun connectVpnNow() {
         // The permission dialog may outlive the entire scan, including an empty result.
-        waitingForFreshWarp = prefsStore.getProxyMode().usesWarpNodes(prefsStore.getWarpProtocol()) &&
+        waitingForFreshWarp = prefsStore.getProxyMode().usesWarpNodes() &&
             WarpScanCoordinator.state.value.isScanning
         val prepareIntent = VpnService.prepare(this)
         if (prepareIntent != null) {

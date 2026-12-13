@@ -2,14 +2,13 @@ package com.vegsh.vpn.data
 
 import com.vegsh.vpn.core.NativeVpnCore
 import com.vegsh.vpn.vpn.VpnRuntimeState
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+private val vpnGateTests = WarpScanRunner()
 
 class VpnGateRepository(
     private val store: PrefsStore,
@@ -17,7 +16,7 @@ class VpnGateRepository(
 ) {
 
     // The native route borrows the live first hop, including in WARP direct
-    // mode. Temporary WireGuard devices are only used while WARP is offline.
+    // mode. A temporary route is only created while WARP is offline.
     suspend fun fetchNodes(probeJpNodes: Boolean = true): Result<VpnGateFetchResult> =
         withContext(Dispatchers.IO) {
             if (!NativeVpnCore.loaded) {
@@ -53,14 +52,34 @@ class VpnGateRepository(
             }
 
             if (!snap.allowsTemporaryWarp) return@withContext switchingError()
+            val protocol = store.getWarpProtocol()
+            if (protocol == WarpTransportProtocol.MASQUE) {
+                return@withContext routeResult {
+                    val resp = warpRepo.withTemporaryMasque { config ->
+                        NativeVpnCore.fetchVpnGateNodesParsed(
+                            VpnGateFetchRequest(
+                                preferActiveTunnel = false,
+                                masqueConfig = config,
+                                probeJpNodes = probeJpNodes
+                            )
+                        )
+                    }
+                    val list = resp.nodes.orEmpty()
+                    check(resp.viaWarp && resp.error.isBlank() && list.isNotEmpty()) {
+                        resp.error.ifBlank { "通过 MASQUE 获取 VPNGate 节点失败" }
+                    }
+                    store.saveCachedVpnGateNodes(list)
+                    VpnGateFetchResult(list, true, resp.warpEndpoint, resp.routeDesc)
+                }
+            }
             var lastError = ""
             val account = store.getWarpAccount() ?: warpRepo.registerAccount().getOrNull()
             if (account != null) {
                 val candidateEndpoints = buildList {
-                    if (!store.isAutoLowestWarp()) {
-                        store.getManualWarpNode()?.let { add(it.address) }
+                    if (!store.isAutoLowestWarp(protocol)) {
+                        store.getManualWarpNode(protocol)?.let { add(it.address) }
                     }
-                    store.getWarpNodes().take(2).forEach { ep ->
+                    store.getWarpNodes(protocol).take(2).forEach { ep ->
                         if (!contains(ep.address)) add(ep.address)
                     }
                     if (isEmpty()) {
@@ -71,17 +90,17 @@ class VpnGateRepository(
 
                 for (ep in candidateEndpoints) {
                     currentCoroutineContext().ensureActive()
-                    if (!VpnRuntimeState.snapshot.value.allowsTemporaryWarp) return@withContext switchingError()
+                    if (protocol != store.getWarpProtocol() || !VpnRuntimeState.snapshot.value.allowsTemporaryWarp) return@withContext switchingError()
                     val req = VpnGateFetchRequest(
                         useWarp = true,
                         preferActiveTunnel = false,
-                        warpConfig = toNativeConfig(account, ep),
+                        warpConfig = account.forRequest(ep),
                         probeJpNodes = probeJpNodes,
                         timeoutSec = 35
                     )
                     val resp = NativeVpnCore.fetchVpnGateNodesParsed(req)
                     currentCoroutineContext().ensureActive()
-                    if (!VpnRuntimeState.snapshot.value.allowsTemporaryWarp) return@withContext switchingError()
+                    if (protocol != store.getWarpProtocol() || !VpnRuntimeState.snapshot.value.allowsTemporaryWarp) return@withContext switchingError()
                     val list = resp.nodes.orEmpty()
                     if (resp.error.isBlank() && list.isNotEmpty()) {
                         store.saveCachedVpnGateNodes(list)
@@ -101,7 +120,7 @@ class VpnGateRepository(
 
             // Final fallback when not connected to WARP: try direct fetch
             currentCoroutineContext().ensureActive()
-            if (!VpnRuntimeState.snapshot.value.allowsTemporaryWarp) return@withContext switchingError()
+            if (protocol != store.getWarpProtocol() || !VpnRuntimeState.snapshot.value.allowsTemporaryWarp) return@withContext switchingError()
             val directReq = VpnGateFetchRequest(
                 useWarp = false,
                 preferActiveTunnel = false,
@@ -129,16 +148,12 @@ class VpnGateRepository(
 
     private fun <T> switchingError(): Result<T> = Result.failure(IllegalStateException("VPN 连接切换中"))
 
-    private fun toNativeConfig(account: WarpAccount, endpoint: String): WireGuardNativeConfig {
-        return WireGuardNativeConfig(
-            privateKey = account.privateKey,
-            peerPublicKey = account.peerPublicKey,
-            endpoint = endpoint,
-            addressV4 = account.addressV4.ifBlank { "172.16.0.2" },
-            addressV6 = account.addressV6,
-            reserved = account.reserved,
-            mtu = 1280
-        )
+    private suspend fun <T> routeResult(action: suspend () -> T): Result<T> = try {
+        Result.success(action())
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Result.failure(e)
     }
 
     /**
@@ -160,16 +175,18 @@ class VpnGateRepository(
 
         val snap = VpnRuntimeState.snapshot.value
         if (!snap.hasActiveWarp && !snap.allowsTemporaryWarp) return@withContext switchingError()
+        val protocol = store.getWarpProtocol()
+        val temporaryMasque = !snap.hasActiveWarp && protocol == WarpTransportProtocol.MASQUE
         var wgCfg: WireGuardNativeConfig? = null
-        if (!snap.hasActiveWarp) {
+        if (!snap.hasActiveWarp && !temporaryMasque) {
             val acc = store.getWarpAccount() ?: warpRepo.registerAccount().getOrNull()
             if (acc != null) {
-                val ep = if (!store.isAutoLowestWarp()) {
-                    store.getManualWarpNode()?.address
+                val ep = if (!store.isAutoLowestWarp(protocol)) {
+                    store.getManualWarpNode(protocol)?.address
                 } else {
                     null
-                } ?: store.getWarpNodes().minByOrNull { it.rttMs }?.address ?: "162.159.192.1:2408"
-                wgCfg = toNativeConfig(acc, ep)
+                } ?: store.getWarpNodes(protocol).minByOrNull { it.rttMs }?.address ?: "162.159.192.1:2408"
+                wgCfg = acc.forRequest(ep)
             }
         }
 
@@ -184,9 +201,11 @@ class VpnGateRepository(
         }
 
         currentCoroutineContext().ensureActive()
-        if (!snap.hasActiveWarp && !VpnRuntimeState.snapshot.value.allowsTemporaryWarp) return@withContext switchingError()
+        if (protocol != store.getWarpProtocol() || (!snap.hasActiveWarp && !VpnRuntimeState.snapshot.value.allowsTemporaryWarp)) {
+            return@withContext switchingError()
+        }
         val req = VpnGateTestRequest(
-            useWarp = snap.hasActiveWarp || wgCfg != null,
+            useWarp = snap.hasActiveWarp || temporaryMasque || wgCfg != null,
             preferActiveTunnel = snap.hasActiveWarp,
             warpConfig = wgCfg,
             nodes = targets,
@@ -195,22 +214,14 @@ class VpnGateRepository(
             timeoutMs = 10000
         )
 
-        var finalProg = VpnGateTestProgress()
-        coroutineScope {
-            val poller = launch {
-                while (isActive) {
-                    delay(if (VpnRuntimeState.isUiInForeground) 350L else 1500L)
-                    if (!VpnRuntimeState.isUiInForeground) continue
-                    val p = NativeVpnCore.getVpnGateTestProgressParsed()
-                    onProgress(p)
-                }
+        val finalProg = routeResult {
+            if (temporaryMasque) {
+                warpRepo.withTemporaryMasque { config -> runTest(req.copy(masqueConfig = config), onProgress) }
+            } else {
+                runTest(req, onProgress)
             }
-            try {
-                finalProg = NativeVpnCore.testVpnGate204Parsed(req)
-            } finally {
-                poller.cancel()
-            }
-        }
+        }.getOrElse { return@withContext Result.failure(it) }
+        currentCoroutineContext().ensureActive()
 
         if (finalProg.error.isNotBlank() && finalProg.results.isNullOrEmpty()) {
             return@withContext Result.failure(IllegalStateException(finalProg.error))
@@ -232,6 +243,19 @@ class VpnGateRepository(
         }
         onProgress(finalProg.copy(testing = false))
         Result.success(finalProg)
+    }
+
+    private suspend fun runTest(
+        req: VpnGateTestRequest,
+        onProgress: (VpnGateTestProgress) -> Unit
+    ): VpnGateTestProgress = vpnGateTests.run(
+        poll = {
+            if (VpnRuntimeState.isUiInForeground) onProgress(NativeVpnCore.getVpnGateTestProgressParsed())
+        },
+        pollDelayMs = { if (VpnRuntimeState.isUiInForeground) 350L else 1500L },
+        cancelNative = { NativeVpnCore.cancelVpnGateTest() }
+    ) {
+        NativeVpnCore.testVpnGate204Parsed(req).copy(testing = false)
     }
 
     fun cancel204Test() {

@@ -83,3 +83,31 @@ func TestMasqueH2SessionSurvivesDialCleanup(t *testing.T) {
 		t.Fatal("stream not stopped on session close")
 	}
 }
+
+func TestMasqueTargetsKeepTransportAndPort(t *testing.T) {
+	cfg := MasqueConfig{Endpoint: "[2001:db8::4]:8443", Transport: masqueH3}
+	pinned, err := cfg.targets()
+	if err != nil || len(pinned) != 1 || pinned[0].Endpoint != cfg.Endpoint {
+		t.Fatalf("unexpected pin: %+v, %v", pinned, err)
+	}
+	cfg.Alternatives = []MasqueTarget{{"[2001:db8::4]:443", masqueH2}, {"[2001:db8::4]:443", masqueH3}, {"[2001:db8::4]:443", masqueH2}}
+	got, err := cfg.targets()
+	if err != nil || len(got) != 3 || got[1] != cfg.Alternatives[0] || got[2] != cfg.Alternatives[1] {
+		t.Fatalf("unexpected alternatives: %+v, %v", got, err)
+	}
+	cfg.Transport = "WG"
+	if _, err := cfg.targets(); err == nil {
+		t.Fatal("non-MASQUE transport accepted")
+	}
+}
+
+func TestMasqueRegistrationAddresses(t *testing.T) {
+	for input, want := range map[string]string{"[2606:4700:103::]:0": "2606:4700:103::", "[2001:db8::1]:443": "2001:db8::1", "2001:db8::3/128": "2001:db8::3", "192.0.2.4:443": "", "not-an-ip": ""} {
+		if got, _ := masqueIP(input, true); got != want {
+			t.Errorf("%q: got %q, want %q", input, got, want)
+		}
+	}
+	if ip, port := masqueIP("192.0.2.2:8443", false); ip != "192.0.2.2" || port != 8443 {
+		t.Fatalf("invalid IPv4 endpoint: %s:%d", ip, port)
+	}
+}

@@ -22,16 +22,58 @@ class NodeSelectionTest {
     @Test fun manualDirectPinsAddressAndPort() {
         val candidates = warpCandidates(listOf(old, fresh), ipv6, null, direct = true)
         assertEquals(listOf("[2001:db8::1]:4500"), candidates.map { it.address })
-        assertEquals(WarpTransportProtocol.WIREGUARD, WarpTransportProtocol.MASQUE.forScannedNode())
-        assertEquals(WarpTransportProtocol.AWG, WarpTransportProtocol.AWG.forScannedNode())
+        assertTrue(WarpTransportProtocol.AWG.accepts(ipv6))
+        assertFalse(WarpTransportProtocol.MASQUE.accepts(ipv6))
     }
 
-    @Test fun onlyWireGuardAndAwgRoutesWaitForScannedNodes() {
-        assertTrue(ProxyMode.WARP_DIRECT.usesWarpNodes(WarpTransportProtocol.WIREGUARD))
-        assertTrue(ProxyMode.CHAIN_WARP_PROTON.usesWarpNodes(WarpTransportProtocol.AWG))
-        assertTrue(ProxyMode.CHAIN_WARP_VPNGATE.usesWarpNodes(WarpTransportProtocol.WIREGUARD))
-        assertFalse(ProxyMode.VPNGATE_DIRECT.usesWarpNodes(WarpTransportProtocol.WIREGUARD))
-        assertFalse(ProxyMode.WARP_DIRECT.usesWarpNodes(WarpTransportProtocol.MASQUE))
+    @Test fun everyWarpModeUsesItsOwnScannedNodes() {
+        assertTrue(ProxyMode.WARP_DIRECT.usesWarpNodes())
+        assertTrue(ProxyMode.CHAIN_WARP_PROTON.usesWarpNodes())
+        assertTrue(ProxyMode.CHAIN_WARP_VPNGATE.usesWarpNodes())
+        assertFalse(ProxyMode.VPNGATE_DIRECT.usesWarpNodes())
+    }
+
+    @Test fun masqueFiltersPreserveRegisteredPeersAndSeparateTransports() {
+        val profile = MasqueAccount(endpointV6 = "2001:db8::4", endpointH2V6 = "2001:db8::5", ports = listOf(8443))
+        val h3 = masqueScanNodes(profile, MasqueFilter("ipv6", MASQUE_H3), full = true)
+        assertTrue(h3.all { it.isIPv6 && it.transport == MASQUE_H3 })
+        assertTrue(h3.any { it.address == "[2001:db8::4]:8443" })
+        val h2 = masqueScanNodes(profile, MasqueFilter("ipv6", MASQUE_H2), full = false)
+        assertTrue(h2.all { it.isIPv6 && it.transport == MASQUE_H2 && it.port == 443 })
+        assertEquals("[2001:db8::5]:443", h2.first().address)
+        val all = masqueScanNodes(profile, MasqueFilter(), full = true)
+        assertTrue(all.all(WarpTransportProtocol.MASQUE::accepts))
+        assertTrue(all.none(WarpTransportProtocol.WIREGUARD::accepts))
+        assertEquals(all.size, all.distinctBy { it.nodeKey }.size)
+    }
+
+    @Test fun pinDoesNotBecomeAnAutomaticFallback() {
+        val profile = MasqueAccount()
+        val pin = ipv6.copy(transport = MASQUE_H3)
+        val cache = (1..8).map { pin.copy(port = 1200 + it, rttMs = it.toLong()) }
+        val pinned = masqueCandidates(profile, MasqueFilter(), cache, pin, null)
+        assertEquals(listOf(pin), pinned)
+        assertTrue(profile.configFor(pinned).alternatives.isEmpty())
+        val auto = masqueCandidates(profile, MasqueFilter(), cache + old, null, pin)
+        assertEquals(pin, auto.first())
+        assertEquals(MASQUE_H2, auto[1].transport)
+        assertTrue(auto.take(4).any { !it.isIPv6 })
+        assertTrue(auto.none { it == old })
+    }
+
+    @Test fun masqueHelpersNeverIncludeAWireGuardConfig() {
+        val config = MasqueAccount().configFor(listOf(ipv6.copy(transport = MASQUE_H3)))
+        val requests = listOf(
+            VpnGateFetchRequest(preferActiveTunnel = false, masqueConfig = config),
+            VpnGateTestRequest(preferActiveTunnel = false, masqueConfig = config),
+            ProtonGuestRequest(preferActiveTunnel = false, masqueConfig = config),
+            WarpWebProxyRequest(id = 7L, masqueConfig = config)
+        )
+        for (request in requests) {
+            val json = JsonParser.parseString(Gson().toJson(request)).asJsonObject
+            assertEquals(MASQUE_H3, json["masqueConfig"].asJsonObject["transport"].asString)
+            assertFalse(json.has("warpConfig"))
+        }
     }
 
     @Test fun earlyConnectionIgnoresCacheAndStartsBeforeScanEnds() = runBlocking {

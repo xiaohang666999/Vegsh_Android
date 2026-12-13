@@ -17,9 +17,11 @@ import com.vegsh.vpn.data.AttachProtonRequest
 import com.vegsh.vpn.data.ChainConnectRequest
 import com.vegsh.vpn.data.ChainProtonRequest
 import com.vegsh.vpn.data.ChainVpnGateCandidate
-import com.vegsh.vpn.data.MasqueAccount
+import com.vegsh.vpn.data.MASQUE_H2
+import com.vegsh.vpn.data.MASQUE_H3
+import com.vegsh.vpn.data.MasqueConnection
 import com.vegsh.vpn.data.MasqueNativeConfig
-import com.vegsh.vpn.data.MasqueProbeRequest
+import com.vegsh.vpn.data.MasqueResult
 import com.vegsh.vpn.data.PerAppMode
 import com.vegsh.vpn.data.PrefsStore
 import com.vegsh.vpn.data.ProtonGuestAccount
@@ -76,7 +78,9 @@ class VegshVpnService : VpnService() {
     private var activePfd: ParcelFileDescriptor? = null
 
     @Volatile
-    private var activeWarpEndpointForAlert: String = ""
+    private var activeHop: ConnectedHop? = null
+
+    private var lastMasqueRetryMs = 0L
 
     override fun onCreate() {
         super.onCreate()
@@ -98,35 +102,60 @@ class VegshVpnService : VpnService() {
                 }
             }
             ACTION_REFRESH_AND_SWITCH, ACTION_START, null -> {
-                val epoch = connectionEpoch.incrementAndGet()
-                val refresh = intent?.action == ACTION_REFRESH_AND_SWITCH
-                val failedEndpoint = activeWarpEndpointForAlert
-                val requireFresh = intent?.getBooleanExtra(EXTRA_FRESH_WARP, false) == true
-                cancelHealthAlertNotification()
-                startForegroundCompat(if (refresh) "正在刷新并切换节点…" else "正在连接…")
-                val previous = connectJob
-                previous?.cancel()
-                statsJob?.cancel()
-                healthMonitorJob?.cancel()
-                connectJob = serviceScope.launch {
-                    // Let the old attempt finish its native cleanup before probing the new peer.
-                    if (previous != null && !previous.isCompleted && isCurrentEpoch(epoch)) {
-                        runCatching { NativeVpnCore.stopVpn() }
-                        previous.join()
-                    }
-                    if (!isCurrentEpoch(epoch)) return@launch
-                    if (refresh) refreshAndSwitchWarpNode(epoch, failedEndpoint)
-                    else startVpnInternal(epoch, requireFresh)
-                }
+                lastMasqueRetryMs = 0L
+                beginConnection(
+                    refresh = intent?.action == ACTION_REFRESH_AND_SWITCH,
+                    requireFresh = intent?.getBooleanExtra(EXTRA_FRESH_WARP, false) == true
+                )
             }
         }
         return START_STICKY
     }
 
+    private fun beginConnection(refresh: Boolean, requireFresh: Boolean) {
+        val epoch = connectionEpoch.incrementAndGet()
+        val failedHop = activeHop
+        cancelHealthAlertNotification()
+        startForegroundCompat(if (refresh) "正在刷新并切换节点…" else "正在连接…")
+        val previous = connectJob
+        previous?.cancel()
+        statsJob?.cancel()
+        healthMonitorJob?.cancel()
+        connectJob = serviceScope.launch {
+            // Let the old attempt finish its native cleanup before probing the new peer.
+            if (previous != null && !previous.isCompleted && isCurrentEpoch(epoch)) {
+                runCatching { NativeVpnCore.stopVpn() }
+                previous.join()
+            }
+            if (!isCurrentEpoch(epoch)) return@launch
+            if (refresh) refreshAndSwitchWarpNode(epoch, failedHop)
+            else startVpnInternal(epoch, requireFresh)
+        }
+    }
+
+    // A closed CONNECT stream cannot be revived by an HTTP health check. Reopen
+    // a pin in place; automatic selection can refresh once per minute.
+    private suspend fun retryDroppedMasque(epoch: Long): Boolean = withContext(Dispatchers.Main.immediate) {
+        val snap = VpnRuntimeState.snapshot.value
+        val now = SystemClock.elapsedRealtime()
+        if (!isCurrentEpoch(epoch) || snap.activeWarpProtocol != WarpTransportProtocol.MASQUE ||
+            store.getWarpProtocol() != snap.activeWarpProtocol || store.getProxyMode() != snap.mode ||
+            (lastMasqueRetryMs != 0L && now - lastMasqueRetryMs < 60_000L)
+        ) return@withContext false
+        lastMasqueRetryMs = now
+        beginConnection(refresh = store.isAutoLowestWarp(), requireFresh = false)
+        true
+    }
+
     private fun isCurrentEpoch(epoch: Long): Boolean = connectionEpoch.get() == epoch
 
-    private suspend fun startVpnInternal(epoch: Long, requireFresh: Boolean = false) {
+    private suspend fun startVpnInternal(
+        epoch: Long,
+        requireFresh: Boolean = false,
+        suggested: WarpEndpoint? = null
+    ) {
         val mode = store.getProxyMode()
+        val protocol = store.getWarpProtocol()
         if (!isCurrentEpoch(epoch)) return
         VpnRuntimeState.update {
             VpnRuntimeSnapshot(
@@ -151,21 +180,21 @@ class VegshVpnService : VpnService() {
         if (!isCurrentEpoch(epoch)) return
 
         try {
-            val fresh = if (mode.usesWarpNodes(store.getWarpProtocol())) {
+            val fresh = if (mode.usesWarpNodes()) {
                 if (WarpScanCoordinator.state.value.isScanning || store.getWarpNodes().isEmpty()) {
                     updateConnecting(epoch, "等待可用的 WARP 节点…")
                 }
-                WarpScanCoordinator.takeForConnection(store, warpRepo, requireFresh, serviceRequest = true)
+                WarpScanCoordinator.takeForConnection(store, warpRepo, requireFresh, serviceRequest = true) ?: suggested
             } else {
-                // MASQUE and direct VPNGate do not need a new WireGuard peer.
                 WarpScanCoordinator.stopForConnection(store)
                 null
             }
             if (!isCurrentEpoch(epoch)) return
+            check(protocol == store.getWarpProtocol()) { "WARP 协议已更改，请重新连接" }
             when (mode) {
-                ProxyMode.WARP_DIRECT -> startWarpDirect(epoch, fresh)
-                ProxyMode.CHAIN_WARP_VPNGATE -> startChainWarpVpnGate(epoch, fresh)
-                ProxyMode.CHAIN_WARP_PROTON -> startChainWarpProton(epoch, fresh)
+                ProxyMode.WARP_DIRECT -> startWarpDirect(epoch, fresh, protocol)
+                ProxyMode.CHAIN_WARP_VPNGATE -> startChainWarpVpnGate(epoch, fresh, protocol)
+                ProxyMode.CHAIN_WARP_PROTON -> startChainWarpProton(epoch, fresh, protocol)
                 ProxyMode.VPNGATE_DIRECT -> startDirectVpnGate(epoch)
             }
         } catch (_: CancellationException) {
@@ -269,194 +298,116 @@ class VegshVpnService : VpnService() {
         )
     }
 
-    private data class VerifiedMasqueSelection(
-        val account: MasqueAccount,
-        val config: MasqueNativeConfig,
-        val transport: String,
-        val googleRttMs: Long,
-        val triedCount: Int
-    )
-
-    private suspend fun ensureMasqueAccountAndVerifiedEndpoint(epoch: Long): VerifiedMasqueSelection {
-        var account: MasqueAccount = store.getMasqueAccount() ?: run {
-            updateConnecting(epoch, "正在通过 Cloudflare 官方接口注册 MASQUE 账号…")
-            warpRepo.registerMasqueAccount().getOrElse {
-                throw IllegalStateException("MASQUE 账号注册失败: ${it.message}")
-            }
-        }
-        if (!isCurrentEpoch(epoch)) throw CancellationException()
-
-        data class MasqueCandidate(val endpoint: String, val useHttp2: Boolean)
-
-        fun buildCandidates(acc: MasqueAccount): List<MasqueCandidate> = buildList {
-            val seen = LinkedHashSet<String>()
-            fun addUnique(host: String, port: Int, useHttp2: Boolean) {
-                val h = host.trim()
-                if (h.isBlank() || port <= 0) return
-                val ep = if (h.contains(":")) "[$h]:$port" else "$h:$port"
-                val key = "$ep|$useHttp2"
-                if (seen.add(key)) {
-                    add(MasqueCandidate(ep, useHttp2))
-                }
-            }
-
-            val primaryHost = acc.endpointV4.ifBlank { "162.159.198.1" }
-            val ports = acc.ports.filter { it > 0 }.ifEmpty { listOf(443, 8443, 4443, 500, 4500) }
-            val mainPort = ports.firstOrNull() ?: 443
-
-            // Primary H3/QUIC candidates (auto-fallback to H2/TCP inside native dialer too)
-            addUnique(primaryHost, mainPort, false)
-            addUnique("162.159.198.1", 443, false)
-            addUnique("162.159.198.2", 443, false)
-            for (p in ports) {
-                if (p != mainPort) {
-                    addUnique(primaryHost, p, false)
-                }
-            }
-            // Explicit HTTP/2 over TCP/443 fallback
-            addUnique(primaryHost, 443, true)
-            addUnique("162.159.198.1", 443, true)
-        }.take(6)
-
-        fun buildCfg(acc: MasqueAccount, c: MasqueCandidate) = MasqueNativeConfig(
-            privateKey = acc.privateKey,
-            endpointPublicKey = acc.endpointPublicKey,
-            endpoint = c.endpoint,
-            addressV4 = acc.addressV4.ifBlank { "172.16.0.2" },
-            addressV6 = acc.addressV6,
-            mtu = 1240,
-            useHttp2 = c.useHttp2
-        )
-
-        var candidates = buildCandidates(account)
-
-        if (!store.isConnectivityCheckEnabled()) {
-            val first = candidates.first()
-            return VerifiedMasqueSelection(
-                account = account,
-                config = buildCfg(account, first),
-                transport = if (first.useHttp2) "H2/TCP" else "H3/QUIC",
-                googleRttMs = -1L,
-                triedCount = 1
-            )
-        }
-
-        var retriedAuth = false
-        var lastError = ""
-        var index = 0
-        while (index < candidates.size) {
-            if (!isCurrentEpoch(epoch)) throw CancellationException()
-            val cand = candidates[index]
-            val protoTag = if (cand.useHttp2) "H2/TCP" else "H3/QUIC"
-            updateConnecting(
-                epoch,
-                "正在连接 MASQUE 节点 ${index + 1}/${candidates.size} (${cand.endpoint} · $protoTag) 并测试连通性…"
-            )
-            val cfg = buildCfg(account, cand)
-            val probeResp = withContext(Dispatchers.IO) {
-                NativeVpnCore.probeMasqueGoogle204Parsed(
-                    MasqueProbeRequest(
-                        masqueConfig = cfg,
-                        connectivityUrl = store.getConnectivityUrl(),
-                        timeoutMs = 8500
-                    )
-                )
-            }
-            if (!isCurrentEpoch(epoch)) throw CancellationException()
-
-            if (probeResp.ok) {
-                val actualTransport = probeResp.transport.ifBlank { protoTag }
-                val finalCfg = cfg.copy(useHttp2 = actualTransport.contains("H2", ignoreCase = true))
-                return VerifiedMasqueSelection(
-                    account = account,
-                    config = finalCfg,
-                    transport = actualTransport,
-                    googleRttMs = probeResp.rttMs,
-                    triedCount = index + 1
-                )
-            }
-
-            lastError = probeResp.error.ifBlank { "MASQUE 连通性测试超时" }
-            if (!retriedAuth && lastError.contains("access denied", ignoreCase = true)) {
-                retriedAuth = true
-                updateConnecting(epoch, "MASQUE 凭据已失效，正在自动重新注册…")
-                val refreshed = warpRepo.registerMasqueAccount().getOrNull()
-                if (refreshed != null) {
-                    account = refreshed
-                    candidates = buildCandidates(account)
-                    index = 0
-                    continue
-                }
-            }
-            index++
-        }
-
-        throw IllegalStateException(
-            "已依次尝试 ${candidates.size} 个 MASQUE 端点均未通过连通性测试（$lastError）"
-        )
+    private data class ConnectedHop(
+        val protocol: WarpTransportProtocol,
+        val endpoint: String,
+        val latencyMs: Long,
+        val transport: String = ""
+    ) {
+        val label: String get() = if (transport.isEmpty()) protocol.label else "MASQUE · $transport"
     }
 
-    private suspend fun startWarpMasqueDirect(epoch: Long) {
-        val selection = ensureMasqueAccountAndVerifiedEndpoint(epoch)
-        val cfg = selection.config
-        if (!isCurrentEpoch(epoch)) throw CancellationException()
+    private fun MasqueConnection.connectedHop(): ConnectedHop {
+        check(endpoint.isNotBlank() && (transport == MASQUE_H3 || transport == MASQUE_H2)) {
+            "MASQUE 未返回有效的传输协议和端点"
+        }
+        return ConnectedHop(WarpTransportProtocol.MASQUE, endpoint, latencyMs, transport)
+    }
 
-        updateConnecting(
-            epoch,
-            if (selection.googleRttMs > 0) {
-                "连通性测试通过 (${selection.googleRttMs}ms)，正在建立 MASQUE 隧道 (${cfg.endpoint})…"
+    private fun chainHop(
+        protocol: WarpTransportProtocol,
+        wg: VerifiedWarpSelection?,
+        masque: MasqueConnection?
+    ): ConnectedHop {
+        if (protocol == WarpTransportProtocol.MASQUE) {
+            return checkNotNull(masque) { "第 1 跳 MASQUE 未就绪" }.connectedHop()
+        }
+        checkNotNull(wg) { "第 1 跳 WARP 未就绪" }
+        return ConnectedHop(protocol, wg.endpoint.address, wg.endpoint.rttMs)
+    }
+
+    private fun VerifiedWarpSelection.nativeConfig(useAwg: Boolean, mtu: Int) = WireGuardNativeConfig(
+        privateKey = account.privateKey,
+        peerPublicKey = account.peerPublicKey,
+        endpoint = endpoint.address,
+        addressV4 = account.addressV4.ifBlank { "172.16.0.2" },
+        addressV6 = account.addressV6,
+        reserved = account.reserved,
+        mtu = mtu,
+        awgEnabled = useAwg,
+        awgJc = 3,
+        awgJmin = 64,
+        awgJmax = 128
+    )
+
+    private fun ensureAttempt(epoch: Long) {
+        if (isCurrentEpoch(epoch)) return
+        runCatching { NativeVpnCore.stopVpn() }
+        throw CancellationException()
+    }
+
+    private suspend fun <T : MasqueResult> prepareChain(
+        epoch: Long,
+        protocol: WarpTransportProtocol,
+        fresh: WarpEndpoint?,
+        prepare: (MasqueNativeConfig?) -> T
+    ): T {
+        val poller = pollConnectingPhase(epoch)
+        return try {
+            if (protocol == WarpTransportProtocol.MASQUE) {
+                warpRepo.withMasqueConfig(fresh) { config ->
+                    if (!isCurrentEpoch(epoch)) throw CancellationException()
+                    prepare(config).also { ensureAttempt(epoch) }
+                }
             } else {
-                "正在建立 MASQUE 隧道 (${cfg.endpoint})…"
+                prepare(null).also { ensureAttempt(epoch) }
             }
-        )
-
-        val builder = buildBaseVpnBuilder(
-            sessionName = "Vegsh MASQUE",
-            ipv4 = cfg.addressV4.ifBlank { "172.16.0.2" },
-            ipv6 = cfg.addressV6,
-            mtu = 1240,
-            dnsServers = listOf("1.1.1.1", "1.0.0.1")
-        )
-
-        if (!isCurrentEpoch(epoch)) throw CancellationException()
-        val pfd = builder.establish() ?: throw IllegalStateException("系统未授予 VPN TUN 接口")
-        if (!isCurrentEpoch(epoch)) {
-            runCatching { pfd.close() }
-            throw CancellationException()
+        } finally {
+            poller.cancel()
         }
-        val tunFd = pfd.detachFd()
+    }
 
-        val res = NativeVpnCore.startMasqueConfig(tunFd, cfg)
-        if (!isCurrentEpoch(epoch)) {
-            runCatching { NativeVpnCore.stopVpn() }
-            throw CancellationException()
+    private suspend fun startWarpMasqueDirect(epoch: Long, fresh: WarpEndpoint?) {
+        val url = store.activeConnectivityUrl().orEmpty()
+        var assignedIp = ""
+        val result = warpRepo.withMasqueConfig(fresh) { base ->
+            if (!isCurrentEpoch(epoch)) throw CancellationException()
+            val config = base.copy(connectivityUrl = url)
+            assignedIp = config.addressV4
+            updateConnecting(epoch, "正在连接 MASQUE · ${config.transport} (${config.endpoint})…")
+            val builder = buildBaseVpnBuilder(
+                sessionName = "Vegsh MASQUE",
+                ipv4 = config.addressV4,
+                ipv6 = config.addressV6,
+                mtu = config.mtu,
+                dnsServers = listOf("1.1.1.1", "1.0.0.1")
+            )
+            val pfd = builder.establish() ?: throw IllegalStateException("系统未授予 VPN TUN 接口")
+            pfd.use {
+                if (!isCurrentEpoch(epoch)) throw CancellationException()
+                NativeVpnCore.startMasqueConfig(it.fd, config).also { ensureAttempt(epoch) }
+            }
         }
-        val transport = res.getOrElse {
-            throw it
-        }
-
-        val statusOverride = when {
-            selection.googleRttMs > 0 ->
-                "已连接 · MASQUE ($transport) · 延迟 ${selection.googleRttMs}ms"
-            else ->
-                "已连接 · MASQUE ($transport)"
-        }
-
+        val info = checkNotNull(result.connection) { result.error.ifBlank { "MASQUE 连接失败" } }
+        val hop = info.connectedHop()
+        val latency = if (info.checkMs > 0L) " · 延迟 ${info.checkMs} ms" else ""
         onTunnelConnected(
             epoch = epoch,
             mode = ProxyMode.WARP_DIRECT,
-            warpEndpoint = cfg.endpoint,
-            warpRttMs = selection.googleRttMs,
-            exitNode = "Cloudflare WARP MASQUE (${cfg.endpoint} · $transport)",
-            assignedIp = cfg.addressV4.ifBlank { "172.16.0.2" },
-            customStatusMessage = statusOverride
+            hop = hop,
+            exitNode = "Cloudflare WARP (${hop.endpoint})",
+            assignedIp = assignedIp,
+            customStatusMessage = "已连接 · ${hop.label}$latency"
         )
     }
 
-    private suspend fun startWarpDirect(epoch: Long, fresh: WarpEndpoint?) {
-        val protocol = store.getWarpProtocol()
+    private suspend fun startWarpDirect(
+        epoch: Long,
+        fresh: WarpEndpoint?,
+        protocol: WarpTransportProtocol
+    ) {
         if (protocol == WarpTransportProtocol.MASQUE) {
-            startWarpMasqueDirect(epoch)
+            startWarpMasqueDirect(epoch, fresh)
             return
         }
 
@@ -492,20 +443,7 @@ class VegshVpnService : VpnService() {
         }
         val tunFd = pfd.detachFd()
 
-        val wgCfg = WireGuardNativeConfig(
-            privateKey = account.privateKey,
-            peerPublicKey = account.peerPublicKey,
-            endpoint = endpoint.address,
-            addressV4 = account.addressV4.ifBlank { "172.16.0.2" },
-            addressV6 = account.addressV6,
-            reserved = account.reserved,
-            mtu = 1280,
-            awgEnabled = useAwg,
-            awgJc = 3,
-            awgJmin = 64,
-            awgJmax = 128
-        )
-
+        val wgCfg = selection.nativeConfig(useAwg, 1280)
         val res = NativeVpnCore.startWireGuardConfig(tunFd, wgCfg)
         if (!isCurrentEpoch(epoch)) {
             runCatching { NativeVpnCore.stopVpn() }
@@ -527,15 +465,18 @@ class VegshVpnService : VpnService() {
         onTunnelConnected(
             epoch = epoch,
             mode = ProxyMode.WARP_DIRECT,
-            warpEndpoint = endpoint.address,
-            warpRttMs = if (selection.googleRttMs > 0) selection.googleRttMs else endpoint.rttMs,
+            hop = ConnectedHop(protocol, endpoint.address, selection.googleRttMs.takeIf { it > 0 } ?: endpoint.rttMs),
             exitNode = "Cloudflare WARP $protoLabel (${endpoint.address})",
             assignedIp = account.addressV4.ifBlank { "172.16.0.2" },
             customStatusMessage = statusOverride
         )
     }
 
-    private suspend fun startChainWarpVpnGate(epoch: Long, fresh: WarpEndpoint?) {
+    private suspend fun startChainWarpVpnGate(
+        epoch: Long,
+        fresh: WarpEndpoint?,
+        protocol: WarpTransportProtocol
+    ) {
         val selectedNode = store.getSelectedVpnGateNode()
         val cachedNodes = store.getCachedVpnGateNodes()
 
@@ -560,53 +501,21 @@ class VegshVpnService : VpnService() {
             throw IllegalStateException("请先在「出口连接」页刷新列表并选择一个链式出口节点")
         }
 
-        val protocol = store.getWarpProtocol()
         val useMasque = protocol == WarpTransportProtocol.MASQUE
         val useAwg = protocol == WarpTransportProtocol.AWG
-        var masqueSelection: VerifiedMasqueSelection? = null
-        var wgSelection: VerifiedWarpSelection? = null
-        if (useMasque) {
-            masqueSelection = ensureMasqueAccountAndVerifiedEndpoint(epoch)
-        } else {
-            wgSelection = ensureWarpAccountAndVerifiedEndpoint(epoch, useAwg, fresh)
-        }
+        val wgSelection = if (useMasque) null else ensureWarpAccountAndVerifiedEndpoint(epoch, useAwg, fresh)
         if (!isCurrentEpoch(epoch)) throw CancellationException()
-
-        val hop1Endpoint = if (useMasque) masqueSelection!!.config.endpoint else wgSelection!!.endpoint.address
-        val hop1Rtt = if (useMasque) masqueSelection!!.googleRttMs else wgSelection!!.endpoint.rttMs
-        val hop1ProtoLabel = protocol.label
 
         val firstNode = candidateNodes.first()
         val firstTitle = firstNode.ispLabel.ifBlank { firstNode.countryLong }
         updateConnecting(
             epoch,
-            "链式第1跳：连接 WARP $hop1ProtoLabel ($hop1Endpoint) → 第2跳：$firstTitle (共 ${candidateNodes.size} 个候选节点，失败时自动切换)…"
+            "链式第1跳：连接 WARP ${protocol.label} → 第2跳：$firstTitle (共 ${candidateNodes.size} 个候选节点，失败时自动切换)…"
         )
 
-        val wgCfg = if (useMasque) {
-            WireGuardNativeConfig("", "", "", "172.16.0.2", "", listOf(0, 0, 0), 1240)
-        } else {
-            val acc = wgSelection!!.account
-            val ep = wgSelection.endpoint
-            WireGuardNativeConfig(
-                privateKey = acc.privateKey,
-                peerPublicKey = acc.peerPublicKey,
-                endpoint = ep.address,
-                addressV4 = acc.addressV4.ifBlank { "172.16.0.2" },
-                addressV6 = acc.addressV6,
-                reserved = acc.reserved,
-                mtu = 1280,
-                awgEnabled = useAwg,
-                awgJc = 3,
-                awgJmin = 64,
-                awgJmax = 128
-            )
-        }
-
         val chainReq = ChainConnectRequest(
-            warpConfig = wgCfg,
+            warpConfig = wgSelection?.nativeConfig(useAwg, 1280),
             useMasque = useMasque,
-            masqueConfig = masqueSelection?.config,
             candidates = candidateNodes.map { n ->
                 ChainVpnGateCandidate(
                     hostName = n.hostName,
@@ -623,18 +532,10 @@ class VegshVpnService : VpnService() {
             pingTimeoutMs = 5000
         )
 
-        val phasePoller = pollConnectingPhase(epoch)
-
-        val chainResp = try {
-            NativeVpnCore.prepareChainWarpVpnGateAutoParsed(chainReq)
-        } finally {
-            phasePoller.cancel()
+        val chainResp = prepareChain(epoch, protocol, fresh) { config ->
+            NativeVpnCore.prepareChainWarpVpnGateAutoParsed(chainReq.copy(masqueConfig = config))
         }
 
-        if (!isCurrentEpoch(epoch)) {
-            runCatching { NativeVpnCore.stopVpn() }
-            throw CancellationException()
-        }
         if (!chainResp.ok || chainResp.assignedIp.isBlank()) {
             throw IllegalStateException(
                 humanizeError(chainResp.error.ifBlank { "链式代理连接失败" })
@@ -657,6 +558,7 @@ class VegshVpnService : VpnService() {
             store.saveCachedVpnGateNodes(updated)
         }
 
+        val hop = chainHop(protocol, wgSelection, chainResp.masque)
         val assignedIp = chainResp.assignedIp
         updateConnecting(
             epoch,
@@ -668,7 +570,7 @@ class VegshVpnService : VpnService() {
             sessionName = "Vegsh Chain (${winningNode.hostName})",
             ipv4 = assignedIp,
             ipv6 = "",
-            mtu = 1400,
+            mtu = if (useMasque) 1160 else 1400,
             dnsServers = listOf("1.1.1.1", "8.8.8.8")
         )
 
@@ -698,37 +600,29 @@ class VegshVpnService : VpnService() {
             }
         }
         val statusOverride = buildString {
-            append("已连接 · $hop1ProtoLabel → OpenVPN")
+            append("已连接 · ${hop.label} → OpenVPN")
             if (chainResp.google204Ms > 0) append(" (${chainResp.google204Ms}ms)")
             if (chainResp.triedCount > 1) append(" (自动切换至第 ${chainResp.triedCount} 个节点)")
         }
         onTunnelConnected(
             epoch = epoch,
             mode = ProxyMode.CHAIN_WARP_VPNGATE,
-            warpEndpoint = hop1Endpoint,
-            warpRttMs = hop1Rtt,
+            hop = hop,
             exitNode = exitTitle,
             assignedIp = assignedIp,
             customStatusMessage = statusOverride
         )
     }
 
-    private suspend fun startChainWarpProton(epoch: Long, fresh: WarpEndpoint?) {
-        val protocol = store.getWarpProtocol()
+    private suspend fun startChainWarpProton(
+        epoch: Long,
+        fresh: WarpEndpoint?,
+        protocol: WarpTransportProtocol
+    ) {
         val useMasque = protocol == WarpTransportProtocol.MASQUE
         val useAwg = protocol == WarpTransportProtocol.AWG
-        var masqueSelection: VerifiedMasqueSelection? = null
-        var wgSelection: VerifiedWarpSelection? = null
-        if (useMasque) {
-            masqueSelection = ensureMasqueAccountAndVerifiedEndpoint(epoch)
-        } else {
-            wgSelection = ensureWarpAccountAndVerifiedEndpoint(epoch, useAwg, fresh)
-        }
+        val wgSelection = if (useMasque) null else ensureWarpAccountAndVerifiedEndpoint(epoch, useAwg, fresh)
         if (!isCurrentEpoch(epoch)) throw CancellationException()
-
-        val hop1Endpoint = if (useMasque) masqueSelection!!.config.endpoint else wgSelection!!.endpoint.address
-        val hop1Rtt = if (useMasque) masqueSelection!!.googleRttMs else wgSelection!!.endpoint.rttMs
-        val hop1ProtoLabel = protocol.label
 
         val protonAccount = store.getProtonAccount() ?: ProtonGuestAccount()
         val country = store.getProtonExitCountry().trim().uppercase()
@@ -741,32 +635,11 @@ class VegshVpnService : VpnService() {
             country.isNotBlank() -> ProtonRepository.countryDisplayName(country)
             else -> "自动选择"
         }
-        updateConnecting(epoch, "WARP → Proton · $firstLabel")
-
-        val wgCfg = if (useMasque) {
-            WireGuardNativeConfig("", "", "", "172.16.0.2", "", listOf(0, 0, 0), 1240)
-        } else {
-            val acc = wgSelection!!.account
-            val ep = wgSelection.endpoint
-            WireGuardNativeConfig(
-                privateKey = acc.privateKey,
-                peerPublicKey = acc.peerPublicKey,
-                endpoint = ep.address,
-                addressV4 = acc.addressV4.ifBlank { "172.16.0.2" },
-                addressV6 = acc.addressV6,
-                reserved = acc.reserved,
-                mtu = 1420,
-                awgEnabled = useAwg,
-                awgJc = 3,
-                awgJmin = 64,
-                awgJmax = 128
-            )
-        }
+        updateConnecting(epoch, "WARP ${protocol.label} → Proton · $firstLabel")
 
         val chainReq = ChainProtonRequest(
-            warpConfig = wgCfg,
+            warpConfig = wgSelection?.nativeConfig(useAwg, 1420),
             useMasque = useMasque,
-            masqueConfig = masqueSelection?.config,
             account = protonAccount,
             candidates = candidates,
             exitCountry = country,
@@ -777,17 +650,8 @@ class VegshVpnService : VpnService() {
             pingTimeoutMs = 7000
         )
 
-        val phasePoller = pollConnectingPhase(epoch)
-
-        val chainResp = try {
-            NativeVpnCore.prepareChainWarpProtonParsed(chainReq)
-        } finally {
-            phasePoller.cancel()
-        }
-
-        if (!isCurrentEpoch(epoch)) {
-            runCatching { NativeVpnCore.stopVpn() }
-            throw CancellationException()
+        val chainResp = prepareChain(epoch, protocol, fresh) { config ->
+            NativeVpnCore.prepareChainWarpProtonParsed(chainReq.copy(masqueConfig = config))
         }
 
         chainResp.updatedAccount?.takeIf { it.isValid }?.let { updated ->
@@ -813,6 +677,7 @@ class VegshVpnService : VpnService() {
         }
         if (selectedServer != null) store.setSelectedProtonServer(winningNode)
 
+        val hop = chainHop(protocol, wgSelection, chainResp.masque)
         val assignedIp = chainResp.assignedIp.ifBlank { "10.2.0.2" }
         val latency = if (chainResp.google204Ms > 0) " · 延迟 ${chainResp.google204Ms} ms" else ""
         updateConnecting(epoch, "Proton ${winningNode.name}$latency")
@@ -821,7 +686,7 @@ class VegshVpnService : VpnService() {
             sessionName = "Vegsh Proton (${winningNode.name})",
             ipv4 = assignedIp,
             ipv6 = "",
-            mtu = 1280,
+            mtu = if (useMasque) 1200 else 1280,
             dnsServers = listOf("10.2.0.1", "1.1.1.1")
         )
 
@@ -838,7 +703,7 @@ class VegshVpnService : VpnService() {
             peerPublicKey = winningNode.x25519PublicKey,
             entryIp = winningNode.entryIp,
             port = if (winningNode.port > 0) winningNode.port else 51820,
-            mtu = 1280
+            mtu = if (useMasque) 1200 else 1280
         )
 
         NativeVpnCore.attachTunToProtonResult(tunFd, attachReq).getOrElse {
@@ -862,12 +727,11 @@ class VegshVpnService : VpnService() {
             }
             append(" · 负载 ").append(winningNode.load).append('%')
         }
-        val statusOverride = "已连接 · $hop1ProtoLabel → Proton VPN$latency"
+        val statusOverride = "已连接 · ${hop.label} → Proton VPN$latency"
         onTunnelConnected(
             epoch = epoch,
             mode = ProxyMode.CHAIN_WARP_PROTON,
-            warpEndpoint = hop1Endpoint,
-            warpRttMs = hop1Rtt,
+            hop = hop,
             exitNode = exitTitle,
             assignedIp = assignedIp,
             customStatusMessage = statusOverride
@@ -932,8 +796,7 @@ class VegshVpnService : VpnService() {
         onTunnelConnected(
             epoch = epoch,
             mode = ProxyMode.VPNGATE_DIRECT,
-            warpEndpoint = "",
-            warpRttMs = -1L,
+            hop = null,
             exitNode = exitTitle,
             assignedIp = assignedIp
         )
@@ -1035,15 +898,15 @@ class VegshVpnService : VpnService() {
     private fun onTunnelConnected(
         epoch: Long,
         mode: ProxyMode,
-        warpEndpoint: String,
-        warpRttMs: Long,
+        hop: ConnectedHop?,
         exitNode: String,
         assignedIp: String,
         customStatusMessage: String? = null
     ) {
         if (!isCurrentEpoch(epoch)) return
         cancelHealthAlertNotification()
-        activeWarpEndpointForAlert = warpEndpoint
+        activeHop = hop
+        val warpEndpoint = hop?.endpoint.orEmpty()
         val now = System.currentTimeMillis()
         VpnRuntimeState.update {
             VpnRuntimeSnapshot(
@@ -1051,20 +914,23 @@ class VegshVpnService : VpnService() {
                 statusMessage = customStatusMessage ?: "已连接 · ${mode.protocolDesc}",
                 mode = mode,
                 activeWarpEndpoint = warpEndpoint,
-                activeWarpRttMs = warpRttMs,
+                activeWarpRttMs = hop?.latencyMs ?: -1L,
+                activeWarpProtocol = hop?.protocol,
+                activeMasqueTransport = hop?.transport.orEmpty(),
                 activeExitNode = exitNode,
                 assignedIp = assignedIp,
                 connectedSinceMs = now
             )
         }
-        updateNotification("已连接 (${mode.protocolDesc}) · $exitNode")
+        updateNotification("${customStatusMessage ?: mode.protocolDesc} · $exitNode")
         serviceScope.launch {
             if (isCurrentEpoch(epoch)) {
                 syncLanProxyState()
             }
         }
         startStatsPolling(epoch)
-        startHealthMonitor(epoch, warpEndpoint, exitNode)
+        val entry = if (hop != null && hop.transport.isNotBlank()) "$warpEndpoint · ${hop.transport}" else warpEndpoint
+        startHealthMonitor(epoch, entry, exitNode)
     }
 
     private fun syncLanProxyState() {
@@ -1123,8 +989,13 @@ class VegshVpnService : VpnService() {
         }
     }
 
-    private suspend fun refreshAndSwitchWarpNode(epoch: Long, failedEndpoint: String) {
+    private suspend fun refreshAndSwitchWarpNode(epoch: Long, failedHop: ConnectedHop?) {
         val mode = store.getProxyMode()
+        val protocol = store.getWarpProtocol()
+        if (!mode.usesWarpNodes()) {
+            startVpnInternal(epoch)
+            return
+        }
         VpnRuntimeState.update {
             VpnRuntimeSnapshot(
                 state = ConnectionState.CONNECTING,
@@ -1150,6 +1021,7 @@ class VegshVpnService : VpnService() {
                 fullScan = false,
                 scope = store.getWarpScanScope(),
                 persistResult = true,
+                protocol = protocol,
                 onProgress = { p ->
                     if (isCurrentEpoch(epoch) && p.found > 0) {
                         updateConnecting(epoch, "正在刷新 WARP 节点… 已发现 ${p.found} 个")
@@ -1158,25 +1030,21 @@ class VegshVpnService : VpnService() {
             )
             if (!isCurrentEpoch(epoch)) return
 
-            val scanned = scanRes.getOrElse { emptyList() }
-            if (scanned.isNotEmpty()) {
-                val cleanFailed = failedEndpoint.trim()
-                val preferred = scanned.firstOrNull {
-                    it.address.isNotBlank() && !cleanFailed.contains(it.address)
-                } ?: scanned.first()
-
-                if (!store.isAutoLowestWarp() || cleanFailed.contains(scanned.first().address)) {
+            check(protocol == store.getWarpProtocol()) { "WARP 协议已更改，请重新连接" }
+            val scanned = scanRes.getOrNull().orEmpty()
+            val preferred = scanned.firstOrNull {
+                it.address != failedHop?.endpoint || it.transport != failedHop.transport
+            } ?: scanned.firstOrNull()
+            if (preferred != null) {
+                if (!store.isAutoLowestWarp() || (protocol != WarpTransportProtocol.MASQUE && preferred != scanned.first())) {
                     store.setAutoLowestWarp(false)
                     store.setManualWarpNode(preferred)
                 }
-                updateConnecting(epoch, "已找到新节点 ${preferred.address}，正在重连…")
+                updateConnecting(epoch, "已找到新节点 ${preferred.displayName}，正在重连…")
             } else {
                 updateConnecting(epoch, "未扫描到新节点，正在尝试重新连接…")
             }
-
-            if (isCurrentEpoch(epoch)) {
-                startVpnInternal(epoch)
-            }
+            if (isCurrentEpoch(epoch)) startVpnInternal(epoch, suggested = preferred)
         } catch (_: CancellationException) {
             // Cancelled by user stop/new connect
         } catch (t: Throwable) {
@@ -1215,6 +1083,7 @@ class VegshVpnService : VpnService() {
                     currentCoroutineContext().ensureActive()
                     if (!isCurrentEpoch(epoch)) break
                     if (!st.running) {
+                        if (retryDroppedMasque(epoch)) break
                         if (st.lastError.isNotBlank()) fail(epoch, humanizeError(st.lastError))
                         else forceStopAsync()
                         break

@@ -12,6 +12,7 @@ import com.vegsh.vpn.data.MasqueNativeConfig
 import com.vegsh.vpn.data.MasqueProbeRequest
 import com.vegsh.vpn.data.MasqueProbeResponse
 import com.vegsh.vpn.data.MasqueRegisterResponse
+import com.vegsh.vpn.data.MasqueStartResponse
 import com.vegsh.vpn.data.ProtonGuestRequest
 import com.vegsh.vpn.data.ProtonGuestResponse
 import com.vegsh.vpn.data.VpnGateFetchRequest
@@ -61,9 +62,10 @@ object NativeVpnCore {
     external fun prepareChainWarpProton(requestJson: String): String
     external fun attachTunToProton(tunFd: Int, requestJson: String): String
     external fun startWarpWebProxy(requestJson: String): String
-    external fun stopWarpWebProxy()
+    external fun stopWarpWebProxy(id: Long)
     external fun probeWarpGoogle204(requestJson: String): String
-    external fun registerMasqueAccount(): String
+    external fun registerMasqueAccount(id: Long): String
+    external fun cancelMasqueRegistration(id: Long)
     external fun probeMasqueGoogle204(requestJson: String): String
     external fun startMasque(tunFd: Int, cfgJson: String): String
     external fun startLanProxy(port: Int): String
@@ -232,10 +234,10 @@ object NativeVpnCore {
         }
     }
 
-    fun stopWarpWebProxySafe() {
+    fun stopWarpWebProxySafe(id: Long) {
         if (!loaded) return
         try {
-            stopWarpWebProxy()
+            stopWarpWebProxy(id)
         } catch (_: Throwable) {
         }
     }
@@ -253,12 +255,12 @@ object NativeVpnCore {
         }
     }
 
-    fun registerMasqueAccountParsed(): MasqueRegisterResponse {
+    fun registerMasqueAccountParsed(id: Long): MasqueRegisterResponse {
         if (!loaded) {
             return MasqueRegisterResponse(ok = false, error = "内置 VPN 内核未加载")
         }
         return try {
-            val raw = registerMasqueAccount()
+            val raw = registerMasqueAccount(id)
             gson.fromJson(raw, MasqueRegisterResponse::class.java)
                 ?: MasqueRegisterResponse(ok = false, error = "内核返回空响应")
         } catch (t: Throwable) {
@@ -279,16 +281,11 @@ object NativeVpnCore {
         }
     }
 
-    fun startMasqueConfig(tunFd: Int, cfg: MasqueNativeConfig): Result<String> {
-        if (!loaded) {
-            return Result.failure(IllegalStateException("内置 VPN 内核未加载"))
-        }
-        val res = startMasque(tunFd, gson.toJson(cfg))
-        return when {
-            res.startsWith("OK:") -> Result.success(res.removePrefix("OK:"))
-            res.isEmpty() -> Result.success("H3/QUIC")
-            else -> Result.failure(IllegalStateException(res.removePrefix("ERROR:")))
-        }
+    fun startMasqueConfig(tunFd: Int, cfg: MasqueNativeConfig): MasqueStartResponse {
+        if (!loaded) return MasqueStartResponse(error = "内置 VPN 内核未加载")
+        val raw = startMasque(tunFd, gson.toJson(cfg))
+        return gson.fromJson(raw, MasqueStartResponse::class.java)
+            ?: MasqueStartResponse(error = "内核返回空响应")
     }
 
     fun startLanProxySafe(port: Int): Result<Int> {

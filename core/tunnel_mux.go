@@ -92,7 +92,7 @@ func extractMuxFlowKey(pkt []byte, uplink bool) (muxFlowKey, bool) {
 // live active-tunnel health checks route directly through the active VPN.
 type TunnelMux struct {
 	netTun   tun.Device
-	tnet     *netstack.Net
+	tnet     tunnelNetwork
 	resolver *net.Resolver
 
 	flows       sync.Map // muxFlowKey -> int64 (last active Unix sec)
@@ -130,6 +130,10 @@ func NewTunnelMux(ipv4Str, ipv6Str string, mtu int) (*TunnelMux, error) {
 		return nil, fmt.Errorf("create tunnel mux netstack: %w", err)
 	}
 
+	return newTunnelMux(netTun, tnet), nil
+}
+
+func newTunnelMux(netTun tun.Device, tnet tunnelNetwork) *TunnelMux {
 	m := &TunnelMux{
 		netTun:      netTun,
 		tnet:        tnet,
@@ -173,7 +177,7 @@ func NewTunnelMux(ipv4Str, ipv6Str string, mtu int) (*TunnelMux, error) {
 		}
 	}()
 
-	return m, nil
+	return m
 }
 
 func (m *TunnelMux) RecordUplinkPacket(pkt []byte) {

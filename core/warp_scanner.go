@@ -116,26 +116,28 @@ var coloNames = map[string]string{
 }
 
 type WarpScanRequest struct {
-	ConnectivityURL   string   `json:"connectivityUrl"`
-	ScanID            int64    `json:"scanId"`
-	PrivateKey        string   `json:"privateKey"`
-	PeerPublicKey     string   `json:"peerPublicKey"`
-	AddressV4         string   `json:"addressV4"`
-	Reserved          []byte   `json:"reserved"`
-	CIDRs             []string `json:"cidrs"`
-	Scope             string   `json:"scope"` // "all" (default), "only_8x", "classic", "ipv6", "dual"
-	Ports             []int    `json:"ports"`
-	FastPorts         bool     `json:"fastPorts"`
-	ProbeColo         bool     `json:"probeColo"`
-	VerifyGoogle      bool     `json:"verifyGoogle"`
-	VerifyConcurrency int      `json:"verifyConcurrency"`
-	VerifyTimeoutMs   int      `json:"verifyTimeoutMs"`
-	Concurrency       int      `json:"concurrency"`
-	TimeoutMs         int      `json:"timeoutMs"`
-	MaxIPs            int      `json:"maxIps"` // 0 = all IPs in CIDRs
+	MasqueConfig      *MasqueConfig `json:"masqueConfig,omitempty"`
+	ConnectivityURL   string        `json:"connectivityUrl"`
+	ScanID            int64         `json:"scanId"`
+	PrivateKey        string        `json:"privateKey"`
+	PeerPublicKey     string        `json:"peerPublicKey"`
+	AddressV4         string        `json:"addressV4"`
+	Reserved          []byte        `json:"reserved"`
+	CIDRs             []string      `json:"cidrs"`
+	Scope             string        `json:"scope"` // "all" (default), "only_8x", "classic", "ipv6", "dual"
+	Ports             []int         `json:"ports"`
+	FastPorts         bool          `json:"fastPorts"`
+	ProbeColo         bool          `json:"probeColo"`
+	VerifyGoogle      bool          `json:"verifyGoogle"`
+	VerifyConcurrency int           `json:"verifyConcurrency"`
+	VerifyTimeoutMs   int           `json:"verifyTimeoutMs"`
+	Concurrency       int           `json:"concurrency"`
+	TimeoutMs         int           `json:"timeoutMs"`
+	MaxIPs            int           `json:"maxIps"` // 0 = all IPs in CIDRs
 }
 
 type WarpNodeResult struct {
+	Transport   string `json:"transport,omitempty"`
 	updated     int64  // scan-local change number; never persisted
 	IP          string `json:"ip"`
 	Port        int    `json:"port"`
@@ -146,6 +148,8 @@ type WarpNodeResult struct {
 }
 
 type WarpScanProgress struct {
+	Error          string           `json:"error,omitempty"`
+	AuthRejected   bool             `json:"authRejected,omitempty"`
 	Revision       int64            `json:"revision"`
 	Scanning       bool             `json:"scanning"`
 	Scanned        int64            `json:"scanned"`
@@ -227,7 +231,13 @@ func warpNodeLess(a, b WarpNodeResult) bool {
 	if a.RttMs != b.RttMs {
 		return a.RttMs < b.RttMs
 	}
-	return a.IP < b.IP
+	if a.IP != b.IP {
+		return a.IP < b.IP
+	}
+	if a.Port != b.Port {
+		return a.Port < b.Port
+	}
+	return a.Transport < b.Transport
 }
 
 func GetWarpScanProgressJSON() string { return warpScanProgressSince(-1) }
@@ -530,7 +540,7 @@ func (req *WarpScanRequest) probeEndpointColo(ctx context.Context, node WarpNode
 
 // Use a synchronous dial: an http.Transport can leave a detached dial running
 // past cancellation while the probe's netstack is already being torn down.
-func lookupWarpColo(parent context.Context, tnet *warpProbeNet, timeout time.Duration) (string, string) {
+func lookupWarpColo(parent context.Context, tnet probeDialer, timeout time.Duration) (string, string) {
 	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	c, err := tnet.DialContext(ctx, "tcp", "1.1.1.1:80")
@@ -791,6 +801,34 @@ func (req *WarpScanRequest) addresses() []string {
 	}
 }
 
+func beginWarpScan(id int64, total int, phase string) (context.Context, func()) {
+	scanMu.Lock()
+	defer scanMu.Unlock()
+	if scanCancel != nil || (id != 0 && id <= scanCanceledThrough) {
+		return nil, nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	scanCancel, scanCurrentID = cancel, id
+	scanTotal.Store(int64(total))
+	scanDone.Store(0)
+	scanFoundCount.Store(0)
+	scanHandshakeCount.Store(0)
+	scanGoogleFailCnt.Store(0)
+	setScanPhase(phase)
+	scanFoundMu.Lock()
+	scanFoundList = nil
+	scanRevision = 0
+	scanActive.Store(true)
+	scanFoundMu.Unlock()
+	return ctx, func() {
+		cancel()
+		scanMu.Lock()
+		scanActive.Store(false)
+		scanCancel, scanCurrentID = nil, 0
+		scanMu.Unlock()
+	}
+}
+
 // RunWarpScan scans Cloudflare WARP IP ranges (supporting all 14 verified active IPv4
 // /24 subnets including all 8 8.x.x.x blocks, plus IPv6 2606:4700:d0/d1::). For each
 // unique IP, it stops immediately once ONE reachable port responds, guaranteeing at
@@ -811,6 +849,9 @@ func RunWarpScan(reqJSON string) string {
 			b, _ := json.Marshal(map[string]string{"error": err.Error()})
 			return string(b)
 		}
+	}
+	if req.MasqueConfig != nil {
+		return req.scanMasque(target)
 	}
 	if req.PeerPublicKey == "" {
 		req.PeerPublicKey = warpDefaultPeerPublicKey
@@ -875,32 +916,11 @@ func RunWarpScan(reqJSON string) string {
 
 	ips := req.addresses()
 
-	scanMu.Lock()
-	if scanCancel != nil || (req.ScanID != 0 && req.ScanID <= scanCanceledThrough) {
-		scanMu.Unlock()
+	ctx, finish := beginWarpScan(req.ScanID, len(ips), "probing")
+	if ctx == nil {
 		return `{"scanning":false,"nodes":[]}`
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	scanCancel, scanCurrentID = cancel, req.ScanID
-	scanMu.Unlock()
-	defer func() {
-		cancel()
-		scanMu.Lock()
-		scanCancel, scanCurrentID = nil, 0
-		scanMu.Unlock()
-	}()
-
-	scanTotal.Store(int64(len(ips)))
-	scanDone.Store(0)
-	scanFoundCount.Store(0)
-	scanHandshakeCount.Store(0)
-	scanGoogleFailCnt.Store(0)
-	setScanPhase("probing")
-	scanFoundMu.Lock()
-	scanFoundList = nil
-	scanRevision = 0
-	scanFoundMu.Unlock()
-	scanActive.Store(true)
+	defer finish()
 
 	verifyWorkers := min(req.VerifyConcurrency, len(ips))
 	var verifyCh chan warpCandidate

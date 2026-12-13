@@ -22,9 +22,10 @@ extern char* VegshRegisterOrRefreshProtonGuest(char* req);
 extern char* VegshPrepareChainWarpProton(char* req);
 extern char* VegshAttachTunToProton(int tunFd, char* req);
 extern char* VegshStartWarpWebProxy(char* req);
-extern void VegshStopWarpWebProxy(void);
+extern void VegshStopWarpWebProxy(long long id);
 extern char* VegshProbeWarpGoogle204(char* req);
-extern char* VegshRegisterMasqueAccount(void);
+extern char* VegshRegisterMasqueAccount(long long id);
+extern void VegshCancelMasqueRegistration(long long id);
 extern char* VegshProbeMasqueGoogle204(char* req);
 extern char* VegshStartMasque(int tunFd, char* cfg);
 extern char* VegshStartLanProxy(int port);
@@ -193,10 +194,10 @@ Java_com_vegsh_vpn_core_NativeVpnCore_startWarpWebProxy(JNIEnv* env, jobject thi
 }
 
 JNIEXPORT void JNICALL
-Java_com_vegsh_vpn_core_NativeVpnCore_stopWarpWebProxy(JNIEnv* env, jobject thiz) {
+Java_com_vegsh_vpn_core_NativeVpnCore_stopWarpWebProxy(JNIEnv* env, jobject thiz, jlong id) {
     (void)env;
     (void)thiz;
-    VegshStopWarpWebProxy();
+    VegshStopWarpWebProxy((long long)id);
 }
 
 JNIEXPORT jstring JNICALL
@@ -209,9 +210,16 @@ Java_com_vegsh_vpn_core_NativeVpnCore_probeWarpGoogle204(JNIEnv* env, jobject th
 }
 
 JNIEXPORT jstring JNICALL
-Java_com_vegsh_vpn_core_NativeVpnCore_registerMasqueAccount(JNIEnv* env, jobject thiz) {
+Java_com_vegsh_vpn_core_NativeVpnCore_registerMasqueAccount(JNIEnv* env, jobject thiz, jlong id) {
     (void)thiz;
-    return cstr_to_jstring_and_free(env, VegshRegisterMasqueAccount());
+    return cstr_to_jstring_and_free(env, VegshRegisterMasqueAccount((long long)id));
+}
+
+JNIEXPORT void JNICALL
+Java_com_vegsh_vpn_core_NativeVpnCore_cancelMasqueRegistration(JNIEnv* env, jobject thiz, jlong id) {
+    (void)env;
+    (void)thiz;
+    VegshCancelMasqueRegistration((long long)id);
 }
 
 JNIEXPORT jstring JNICALL

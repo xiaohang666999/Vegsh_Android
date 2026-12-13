@@ -152,8 +152,8 @@ func TestWarpRefreshBorrowsOnlyTheLiveFirstHop(t *testing.T) {
 	defer first.Close()
 	for _, tc := range []struct {
 		mode string
-		wg   *netstack.Net
-		want *netstack.Net
+		wg   tunnelNetwork
+		want tunnelNetwork
 	}{
 		{"wireguard", nil, direct.tnet}, {"masque", nil, direct.tnet},
 		{"chain_warp_proton", first.tnet, first.tnet}, {"chain_warp_vpngate", first.tnet, first.tnet},
@@ -161,7 +161,7 @@ func TestWarpRefreshBorrowsOnlyTheLiveFirstHop(t *testing.T) {
 		e := &VpnEngine{mode: tc.mode, running: true, wgNet: tc.wg, activeMux: direct, endpoint: "cached-endpoint"}
 		// A stale UI request (preferActive=false) must share WARP too.
 		for _, require := range []bool{false, true} {
-			r, err := e.warpForRequest(t.Context(), nil, require, nil)
+			r, err := e.warpForRequest(t.Context(), nil, require, nil, nil)
 			if err != nil || r.net != tc.want || r.temporary != nil || r.endpoint != e.endpoint {
 				t.Fatalf("%s did not use live WARP: %v", tc.mode, err)
 			}
@@ -177,13 +177,13 @@ func TestWarpRefreshBorrowsOnlyTheLiveFirstHop(t *testing.T) {
 		{running: true, mode: "wireguard"},
 		{running: true, mode: "chain_warp_proton", activeMux: direct},
 	} {
-		if r, err := e.warpForRequest(t.Context(), nil, false, cfg); err == nil {
+		if r, err := e.warpForRequest(t.Context(), nil, false, cfg, nil); err == nil {
 			r.close()
 			t.Fatal("request fell back to a second WireGuard device")
 		}
 	}
 	var idle VpnEngine
-	if r, err := idle.warpForRequest(t.Context(), nil, true, cfg); err == nil {
+	if r, err := idle.warpForRequest(t.Context(), nil, true, cfg, nil); err == nil {
 		r.close()
 		t.Fatal("lost active route silently opened a temporary device")
 	}
@@ -201,7 +201,7 @@ func TestStartingVpnRetiresAnEarlierListRefresh(t *testing.T) {
 	var e VpnEngine
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	route, err := e.warpForRequest(ctx, cancel, false, cfg)
+	route, err := e.warpForRequest(ctx, cancel, false, cfg, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -352,7 +352,7 @@ func TestActiveWarpRefreshDoesNotInterruptUserTraffic(t *testing.T) {
 		if _, err := user.Write([]byte(ordinary)); err != nil {
 			t.Fatal(err)
 		}
-		route, err := e.warpForRequest(t.Context(), nil, true, nil)
+		route, err := e.warpForRequest(t.Context(), nil, true, nil, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
