@@ -33,6 +33,8 @@ fun sortVpnGateNodes(nodes: List<VpnGateNode>): List<VpnGateNode> = nodes.sorted
         .thenByDescending { it.score }
 )
 
+// List order and offline fallback only. Send every region to the core; only
+// the live first-hop WARP tunnel can measure latency to Proton gateways.
 fun protonCandidates(
     nodes: List<ProtonServerNode>,
     selected: ProtonServerNode?,

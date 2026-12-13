@@ -55,7 +55,7 @@ class ProtonVerifyDialogFragment : DialogFragment() {
     private var proxyStarted = false
     private var verifyUrl: String = ""
     private var warpConfig: WireGuardNativeConfig? = null
-    private var reusedPrimaryKey: Boolean = false
+    private var requireActiveWarp: Boolean = false
 
     var onVerified: ((solvedToken: String, solvedType: String) -> Unit)? = null
     var onCancelled: (() -> Unit)? = null
@@ -66,7 +66,7 @@ class ProtonVerifyDialogFragment : DialogFragment() {
         val token = args.getString(ARG_TOKEN).orEmpty()
         val methods = args.getString(ARG_METHODS).orEmpty().ifBlank { "captcha" }
         val rawWebUrl = args.getString(ARG_WEB_URL).orEmpty()
-        reusedPrimaryKey = args.getBoolean(ARG_REUSED_PRIMARY, false)
+        requireActiveWarp = args.getBoolean(ARG_ACTIVE_WARP, false)
         val wgJson = args.getString(ARG_WARP_CFG_JSON).orEmpty()
         if (wgJson.isNotBlank()) {
             warpConfig = runCatching {
@@ -200,7 +200,7 @@ class ProtonVerifyDialogFragment : DialogFragment() {
             return
         }
 
-        if (cfg == null) {
+        if (cfg == null && !requireActiveWarp) {
             tvSubtitle?.text = "正在加载 Proton 官方人机验证页面（直连）…"
             webView?.loadUrl(verifyUrl)
             return
@@ -211,8 +211,7 @@ class ProtonVerifyDialogFragment : DialogFragment() {
             val proxyResp = withContext(Dispatchers.IO) {
                 NativeVpnCore.startWarpWebProxyParsed(
                     WarpWebProxyRequest(
-                        useWarp = true,
-                        reusedPrimaryKey = reusedPrimaryKey,
+                        preferActiveTunnel = requireActiveWarp,
                         warpConfig = cfg
                     )
                 )
@@ -374,7 +373,7 @@ class ProtonVerifyDialogFragment : DialogFragment() {
         private const val ARG_METHODS = "arg_methods"
         private const val ARG_WEB_URL = "arg_web_url"
         private const val ARG_WARP_CFG_JSON = "arg_warp_cfg_json"
-        private const val ARG_REUSED_PRIMARY = "arg_reused_primary"
+        private const val ARG_ACTIVE_WARP = "arg_active_warp"
 
         private const val INJECTED_MESSAGE_BRIDGE_JS = """
             (function() {
@@ -402,7 +401,7 @@ class ProtonVerifyDialogFragment : DialogFragment() {
         fun newInstance(
             challenge: ProtonHumanVerificationChallenge,
             warpConfig: WireGuardNativeConfig?,
-            reusedPrimaryKey: Boolean
+            requireActiveWarp: Boolean
         ): ProtonVerifyDialogFragment {
             val f = ProtonVerifyDialogFragment()
             f.arguments = Bundle().apply {
@@ -415,7 +414,7 @@ class ProtonVerifyDialogFragment : DialogFragment() {
                 if (warpConfig != null) {
                     putString(ARG_WARP_CFG_JSON, Gson().toJson(warpConfig))
                 }
-                putBoolean(ARG_REUSED_PRIMARY, reusedPrimaryKey)
+                putBoolean(ARG_ACTIVE_WARP, requireActiveWarp)
             }
             return f
         }

@@ -86,6 +86,35 @@ class NodeSelectionTest {
         assertEquals(us, protonCandidates(listOf(jp, us, jp2), null, "").first())
     }
 
+    @Test fun allRegionsReachTheCoreBeforeTheRetryLimitAndManualSelectionIsExplicit() {
+        val usNodes = (1..7).map { us.copy(name = "US-$it", entryIp = "192.0.2.${it + 20}") }
+        val list = usNodes + jp
+        val automatic = ChainProtonRequest(
+            warpConfig = WireGuardNativeConfig("", "", "", "", "", emptyList()),
+            account = ProtonGuestAccount(), candidates = protonCandidates(list, null, ""),
+            serversFetchedAt = 1700000000L
+        )
+        val json = JsonParser.parseString(Gson().toJson(automatic)).asJsonObject
+        assertFalse(json["serverPinned"].asBoolean)
+        assertEquals("", json["exitCountry"].asString)
+        assertEquals(1700000000L, json["serversFetchedAt"].asLong)
+        assertEquals(8, json["candidates"].asJsonArray.size())
+        assertEquals("JP", json["candidates"].asJsonArray[7].asJsonObject["exitCountry"].asString)
+        val pin = automatic.copy(candidates = protonCandidates(list, jp, ""), serverPinned = true)
+        val pinJson = JsonParser.parseString(Gson().toJson(pin)).asJsonObject
+        assertTrue(pinJson["serverPinned"].asBoolean)
+        assertEquals(jp, pin.candidates.first())
+    }
+
+    @Test fun regionLatencyIsIndependentOfFinalConnectivityCheck() {
+        val result = Gson().fromJson(
+            """{"ok":true,"regionRttMs":29,"google204Ms":260}""", ChainProtonResponse::class.java
+        )
+        assertEquals(29L, result.regionRttMs)
+        assertEquals(260L, result.google204Ms)
+        assertEquals(0L, Gson().fromJson("{}", ChainProtonResponse::class.java).regionRttMs)
+    }
+
     @Test fun regionSurvivesRequestSerializationEvenWhenCacheIsEmpty() {
         val request = ChainProtonRequest(
             warpConfig = WireGuardNativeConfig("", "", "", "", "", emptyList()),

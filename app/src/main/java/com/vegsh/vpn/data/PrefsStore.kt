@@ -1,8 +1,14 @@
 package com.vegsh.vpn.data
 
 import android.content.Context
+import android.content.SharedPreferences
 import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.distinctUntilChanged
 
 class PrefsStore(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences("vegsh_prefs", Context.MODE_PRIVATE)
@@ -84,16 +90,34 @@ class PrefsStore(context: Context) {
         prefs.edit().putString(KEY_WARP_SCAN_SCOPE, scope).apply()
     }
 
-    /**
-     * Global toggle for Google connectivity check (enabled by default).
-     * Controls both WARP node scan concurrent Google 204 filtering and pre-connect probing.
-     */
-    fun isGoogleConnectivityCheckEnabled(): Boolean =
-        prefs.getBoolean(KEY_GOOGLE_CONNECTIVITY_CHECK, true)
+    // Keep the old switch key so upgrades respect an existing opt-out.
+    fun isConnectivityCheckEnabled(): Boolean = prefs.getBoolean(KEY_CONNECTIVITY_CHECK, true)
 
-    fun setGoogleConnectivityCheckEnabled(enabled: Boolean) {
-        prefs.edit().putBoolean(KEY_GOOGLE_CONNECTIVITY_CHECK, enabled).apply()
+    fun setConnectivityCheckEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_CONNECTIVITY_CHECK, enabled).apply()
     }
+
+    fun getConnectivityUrl(): String = prefs.getString(KEY_CONNECTIVITY_URL, null) ?: DEFAULT_CONNECTIVITY_URL
+
+    fun applyConnectivityUrl(input: String): String? {
+        val url = normalizeConnectivityUrl(input) ?: return null
+        prefs.edit().putString(KEY_CONNECTIVITY_URL, url).apply()
+        return url
+    }
+
+    fun activeConnectivityUrl(): String? = if (isConnectivityCheckEnabled()) getConnectivityUrl() else null
+
+    // The running VPN sees changes without reconnecting or polling preferences.
+    fun connectivityChanges(): Flow<String?> = callbackFlow<String?> {
+        val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+            if (key == KEY_CONNECTIVITY_CHECK || key == KEY_CONNECTIVITY_URL || key == null) {
+                trySend(activeConnectivityUrl())
+            }
+        }
+        prefs.registerOnSharedPreferenceChangeListener(listener)
+        trySend(activeConnectivityUrl())
+        awaitClose { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
+    }.conflate().distinctUntilChanged()
 
     fun isAutoLowestWarp(): Boolean = prefs.getBoolean(KEY_AUTO_LOWEST_WARP, true)
 
@@ -229,8 +253,13 @@ class PrefsStore(context: Context) {
         }
     }
 
+    fun getProtonServersFetchedAt(): Long = prefs.getLong(KEY_PROTON_FETCHED_AT, 0L)
+
     fun saveCachedProtonServers(nodes: List<ProtonServerNode>) {
-        prefs.edit().putString(KEY_CACHED_PROTON, gson.toJson(nodes)).apply()
+        prefs.edit()
+            .putString(KEY_CACHED_PROTON, gson.toJson(nodes))
+            .putLong(KEY_PROTON_FETCHED_AT, System.currentTimeMillis() / 1000L)
+            .apply()
     }
 
     fun getPerAppMode(): PerAppMode {
@@ -278,7 +307,8 @@ class PrefsStore(context: Context) {
         private const val KEY_WARP_HELPER_ACCOUNT = "warp_helper_account"
         private const val KEY_WARP_NODES = "warp_nodes"
         private const val KEY_WARP_SCAN_SCOPE = "warp_scan_scope"
-        private const val KEY_GOOGLE_CONNECTIVITY_CHECK = "google_connectivity_check_enabled"
+        private const val KEY_CONNECTIVITY_CHECK = "google_connectivity_check_enabled"
+        private const val KEY_CONNECTIVITY_URL = "connectivity_url"
         private const val KEY_AUTO_LOWEST_WARP = "auto_lowest_warp"
         private const val KEY_MANUAL_WARP_NODE = "manual_warp_node"
         private const val KEY_PROXY_MODE = "proxy_mode"
@@ -288,6 +318,7 @@ class PrefsStore(context: Context) {
         private const val KEY_PROTON_EXIT_COUNTRY = "proton_exit_country"
         private const val KEY_SELECTED_PROTON = "selected_proton_server"
         private const val KEY_CACHED_PROTON = "cached_proton_servers"
+        private const val KEY_PROTON_FETCHED_AT = "proton_servers_fetched_at"
         private const val KEY_PER_APP_MODE = "per_app_mode"
         private const val KEY_CHECKED_PACKAGES = "checked_packages"
         private const val KEY_LAN_PROXY_ENABLED = "lan_proxy_enabled"

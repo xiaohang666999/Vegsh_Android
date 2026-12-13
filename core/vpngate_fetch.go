@@ -9,22 +9,16 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/netip"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
-
-	"golang.zx2c4.com/wireguard/conn"
-	"golang.zx2c4.com/wireguard/device"
-	"golang.zx2c4.com/wireguard/tun/netstack"
 )
 
 type VpnGateFetchRequest struct {
 	UseWarp            bool            `json:"useWarp"`
 	PreferActiveTunnel bool            `json:"preferActiveTunnel"`
-	ReusedPrimaryKey   bool            `json:"reusedPrimaryKey"`
 	WarpConfig         WireGuardConfig `json:"warpConfig"`
 	ProbeJpNodes       bool            `json:"probeJpNodes"`
 	TimeoutSec         int             `json:"timeoutSec"`
@@ -139,102 +133,17 @@ func FetchVpnGateNodes(reqJSON string) string {
 
 	var dialFn func(ctx context.Context, network, addr string) (net.Conn, error)
 	var resolver *net.Resolver
-	var cleanup func()
-	usedWarp := false
-	usedEndpoint := req.WarpConfig.Endpoint
+	usedWarp := req.UseWarp || req.PreferActiveTunnel
+	usedEndpoint := ""
 	routeDesc := "直连网络"
-
-	makeNetstackResolver := func(tnet *netstack.Net) *net.Resolver {
-		return &net.Resolver{
-			PreferGo: true,
-			Dial: func(c context.Context, network, address string) (net.Conn, error) {
-				proto := "udp"
-				if strings.HasPrefix(network, "tcp") {
-					proto = "tcp"
-				}
-				conn1, err1 := tnet.DialContext(c, proto, "1.1.1.1:53")
-				if err1 == nil {
-					return conn1, nil
-				}
-				return tnet.DialContext(c, proto, "8.8.8.8:53")
-			},
-		}
-	}
-
-	// Fast path: if a live WARP netstack tunnel is already active (chain mode),
-	// reuse it directly with zero extra WireGuard handshake!
-	if req.PreferActiveTunnel {
-		if activeNet, activeEp := globalEngine.getActiveWarpNet(); activeNet != nil {
-			dialFn = func(c context.Context, network, address string) (net.Conn, error) {
-				return activeNet.DialContext(c, network, address)
-			}
-			resolver = makeNetstackResolver(activeNet)
-			usedWarp = true
-			if activeEp != "" {
-				usedEndpoint = activeEp
-			}
-			routeDesc = "当前连接的 WARP 隧道 (" + usedEndpoint + ")"
-		}
-	}
-
-	if dialFn == nil && req.UseWarp && req.WarpConfig.Endpoint != "" && req.WarpConfig.PrivateKey != "" {
-		uapi, err := buildWireGuardUAPI(req.WarpConfig)
+	if usedWarp {
+		route, err := globalEngine.warpForRequest(ctx, cancel, req.PreferActiveTunnel, &req.WarpConfig)
 		if err != nil {
-			return marshalVpnGateResp(VpnGateFetchResponse{Error: "WARP 配置无效: " + err.Error()})
+			return marshalVpnGateResp(VpnGateFetchResponse{Error: err.Error()})
 		}
-		localV4 := req.WarpConfig.AddressV4
-		if localV4 == "" {
-			localV4 = "172.16.0.2"
-		}
-		localAddrs := []netip.Addr{netip.MustParseAddr(localV4)}
-		if req.WarpConfig.AddressV6 != "" {
-			if a6, err := netip.ParseAddr(req.WarpConfig.AddressV6); err == nil {
-				localAddrs = append(localAddrs, a6)
-			}
-		}
-		dnsAddrs := []netip.Addr{
-			netip.MustParseAddr("1.1.1.1"),
-			netip.MustParseAddr("1.0.0.1"),
-		}
-		mtu := req.WarpConfig.MTU
-		if mtu <= 0 {
-			mtu = 1280
-		}
-
-		netTun, tnet, err := netstack.CreateNetTUN(localAddrs, dnsAddrs, mtu)
-		if err != nil {
-			return marshalVpnGateResp(VpnGateFetchResponse{Error: "创建 WARP 网络栈失败: " + err.Error()})
-		}
-		bind := NewWarpBind(conn.NewDefaultBind(), req.WarpConfig.Reserved, req.WarpConfig.awgOptions())
-		dev := device.NewDevice(netTun, bind, device.NewLogger(device.LogLevelSilent, ""))
-		if err := dev.IpcSet(uapi); err != nil {
-			dev.Close()
-			return marshalVpnGateResp(VpnGateFetchResponse{Error: "WARP IPC 初始化失败: " + err.Error()})
-		}
-		if err := dev.Up(); err != nil {
-			dev.Close()
-			return marshalVpnGateResp(VpnGateFetchResponse{Error: "WARP 隧道启动失败: " + err.Error()})
-		}
-		cleanup = func() {
-			dev.Close()
-			if req.ReusedPrimaryKey {
-				globalEngine.nudgeWireGuardKeepalive()
-			}
-		}
-		defer cleanup()
-
-		dialFn = func(c context.Context, network, address string) (net.Conn, error) {
-			return tnet.DialContext(c, network, address)
-		}
-		// Resolve ALL DNS & PTR lookups via 1.1.1.1 INSIDE the WARP tunnel (immune to local DNS poisoning!)
-		resolver = makeNetstackResolver(tnet)
-		usedWarp = true
-		usedEndpoint = req.WarpConfig.Endpoint
-		if req.PreferActiveTunnel {
-			routeDesc = "当前连接的 WARP (" + usedEndpoint + ")"
-		} else {
-			routeDesc = "WARP 临时隧道 (" + usedEndpoint + ")"
-		}
+		defer route.close()
+		dialFn, resolver = route.net.DialContext, makeNetstackDNSResolver(route.net)
+		usedEndpoint, routeDesc = route.endpoint, route.label()
 	}
 
 	if dialFn == nil {
@@ -289,7 +198,7 @@ func FetchVpnGateNodes(reqJSON string) string {
 			lastErr = err
 			continue
 		}
-		hreq.Header.Set("User-Agent", "vegsh/1.2.4 Android")
+		hreq.Header.Set("User-Agent", "vegsh/1.2.5 Android")
 		resp, err := httpClient.Do(hreq)
 		if err != nil {
 			lastErr = err

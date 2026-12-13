@@ -4,6 +4,9 @@ import com.vegsh.vpn.data.ProxyMode
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.update
 
 enum class ConnectionState {
     DISCONNECTED,
@@ -27,16 +30,34 @@ data class VpnRuntimeSnapshot(
     val txSpeedBps: Long = 0L,
     val connectedSinceMs: Long = 0L,
     val errorDetail: String = ""
-)
+) {
+    val hasActiveWarp: Boolean
+        get() = state == ConnectionState.CONNECTED && activeWarpEndpoint.isNotBlank()
+
+    val allowsTemporaryWarp: Boolean
+        get() = state == ConnectionState.DISCONNECTED || state == ConnectionState.ERROR ||
+            (state == ConnectionState.CONNECTED && mode == ProxyMode.VPNGATE_DIRECT)
+}
 
 object VpnRuntimeState {
     private val _snapshot = MutableStateFlow(VpnRuntimeSnapshot())
     val snapshot: StateFlow<VpnRuntimeSnapshot> = _snapshot.asStateFlow()
 
-    @Volatile
-    var isUiInForeground: Boolean = false
+    private val foreground = MutableStateFlow(false)
+    val uiInForeground = foreground.asStateFlow()
+    var isUiInForeground: Boolean
+        get() = foreground.value
+        set(value) { foreground.value = value }
+
+    private val homeVisible = MutableStateFlow(false)
+    val trafficVisible = combine(foreground, homeVisible) { active, home -> active && home }
+        .distinctUntilChanged()
+
+    fun setHomeVisible(visible: Boolean) {
+        homeVisible.value = visible
+    }
 
     fun update(transform: (VpnRuntimeSnapshot) -> VpnRuntimeSnapshot) {
-        _snapshot.value = transform(_snapshot.value)
+        _snapshot.update(transform)
     }
 }

@@ -4,51 +4,70 @@ import android.os.Build
 import android.util.Base64
 import com.google.gson.JsonParser
 import com.vegsh.vpn.core.NativeVpnCore
-import com.vegsh.vpn.vpn.ConnectionState
 import com.vegsh.vpn.vpn.VpnRuntimeState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicLong
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import org.json.JSONObject
+import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 import java.util.concurrent.TimeUnit
 
+private val nativeScans = WarpScanRunner()
+
+// A first scan can be stopped while it is still preparing its account. Don't
+// hold the account lock or keep an HTTP call alive until the network timeout.
+internal suspend fun <T> Call.useWarpReply(read: (Response) -> T): T =
+    suspendCancellableCoroutine { waiting ->
+        waiting.invokeOnCancellation { cancel() }
+        enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                waiting.resumeWith(Result.failure(e))
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                waiting.resumeWith(runCatching { response.use(read) })
+            }
+        })
+    }
+
 class WarpRepository(private val store: PrefsStore) {
 
     private companion object {
         val accountLock = Mutex()
         val helperLock = Mutex()
-        // Native scan progress belongs to a single process-wide scanner.
-        val scanLock = Mutex()
+        val client by lazy {
+            OkHttpClient.Builder()
+                .connectTimeout(15, TimeUnit.SECONDS)
+                .readTimeout(20, TimeUnit.SECONDS)
+                .writeTimeout(15, TimeUnit.SECONDS)
+                .build()
+        }
     }
-
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(20, TimeUnit.SECONDS)
-        .writeTimeout(15, TimeUnit.SECONDS)
-        .build()
 
     private val regEndpoints = listOf(
         "https://api.cloudflareclient.com/v0a2158/reg",
@@ -93,14 +112,17 @@ class WarpRepository(private val store: PrefsStore) {
         Result.success(account)
     }
 
-    /**
-     * Returns a cached secondary WARP account (or registers one) for in-app helper tunnels
-     * such as fetching VPNGate through the currently connected WARP endpoint without ever
-     * conflicting with the primary WireGuard session key.
-     */
-    suspend fun getOrRegisterHelperAccount(): Result<WarpAccount> = helperLock.withLock {
-        store.getWarpHelperAccount()?.let { return@withLock Result.success(it) }
-        registerAccountInternal().onSuccess { store.saveWarpHelperAccount(it) }
+    /** Explicit scans on a live tunnel must use a distinct key, never a primary fallback. */
+    private suspend fun getOrRegisterHelperAccount(): Result<WarpAccount> = helperLock.withLock {
+        val primary = store.getWarpAccount()?.privateKey
+        store.getWarpHelperAccount()?.takeIf { it.privateKey != primary }?.let {
+            return@withLock Result.success(it)
+        }
+        registerAccountInternal().mapCatching {
+            check(it.privateKey != primary) { "WARP 辅助账号不可用" }
+            store.saveWarpHelperAccount(it)
+            it
+        }
     }
 
     private suspend fun registerAccountInternal(): Result<WarpAccount> = withContext(Dispatchers.IO) {
@@ -129,6 +151,7 @@ class WarpRepository(private val store: PrefsStore) {
             var lastErr: Exception? = null
 
             for (url in regEndpoints) {
+                currentCoroutineContext().ensureActive()
                 try {
                     val req = Request.Builder()
                         .url(url)
@@ -138,65 +161,69 @@ class WarpRepository(private val store: PrefsStore) {
                         .header("CF-Client-Version", "a-6.11-2223")
                         .build()
 
-                    client.newCall(req).execute().use { resp ->
-                        val bodyStr = resp.body?.string().orEmpty()
-                        if (!resp.isSuccessful) {
-                            lastErr = IllegalStateException("HTTP ${resp.code}: ${bodyStr.take(180)}")
-                            return@use
-                        }
-                        val root = JsonParser.parseString(bodyStr).asJsonObject
-                        val id = root.get("id")?.asString.orEmpty()
-                        val token = root.get("token")?.asString.orEmpty()
-                        val cfg = root.getAsJsonObject("config")
-                        val clientId = cfg?.get("client_id")?.asString.orEmpty()
-
-                        val addresses = cfg?.getAsJsonObject("interface")?.getAsJsonObject("addresses")
-                        val v4 = addresses?.get("v4")?.asString?.ifBlank { "172.16.0.2" } ?: "172.16.0.2"
-                        val v6 = addresses?.get("v6")?.asString.orEmpty()
-
-                        val peers = cfg?.getAsJsonArray("peers")
-                        val peerPub = if (peers != null && peers.size() > 0) {
-                            peers[0].asJsonObject.get("public_key")?.asString
-                                ?: WarpAccount.DEFAULT_WARP_PEER_PUBKEY
-                        } else {
-                            WarpAccount.DEFAULT_WARP_PEER_PUBKEY
-                        }
-
-                        val reserved = decodeReserved(clientId)
-                        val account = WarpAccount(
-                            deviceId = id,
-                            token = token,
-                            privateKey = kp.privateKey,
-                            publicKey = kp.publicKey,
-                            peerPublicKey = peerPub,
-                            addressV4 = v4,
-                            addressV6 = v6,
-                            clientId = clientId,
-                            reserved = reserved,
-                            registeredAt = System.currentTimeMillis()
-                        )
-                        if (!account.isValid) {
-                            lastErr = IllegalStateException("WARP 返回数据缺少必要字段")
-                            return@use
-                        }
-
-                        // Best-effort enable WARP flag on the newly registered device
-                        enableWarpFlag(url, id, token)
-
-                        return@withContext Result.success(account)
+                    val (code, bodyStr) = client.newCall(req).useWarpReply { resp ->
+                        resp.code to resp.body?.string().orEmpty()
                     }
+                    if (code !in 200..299) {
+                        lastErr = IllegalStateException("HTTP $code: ${bodyStr.take(180)}")
+                        continue
+                    }
+                    val root = JsonParser.parseString(bodyStr).asJsonObject
+                    val id = root.get("id")?.asString.orEmpty()
+                    val token = root.get("token")?.asString.orEmpty()
+                    val cfg = root.getAsJsonObject("config")
+                    val clientId = cfg?.get("client_id")?.asString.orEmpty()
+
+                    val addresses = cfg?.getAsJsonObject("interface")?.getAsJsonObject("addresses")
+                    val v4 = addresses?.get("v4")?.asString?.ifBlank { "172.16.0.2" } ?: "172.16.0.2"
+                    val v6 = addresses?.get("v6")?.asString.orEmpty()
+
+                    val peers = cfg?.getAsJsonArray("peers")
+                    val peerPub = if (peers != null && peers.size() > 0) {
+                        peers[0].asJsonObject.get("public_key")?.asString
+                            ?: WarpAccount.DEFAULT_WARP_PEER_PUBKEY
+                    } else {
+                        WarpAccount.DEFAULT_WARP_PEER_PUBKEY
+                    }
+
+                    val reserved = decodeReserved(clientId)
+                    val account = WarpAccount(
+                        deviceId = id,
+                        token = token,
+                        privateKey = kp.privateKey,
+                        publicKey = kp.publicKey,
+                        peerPublicKey = peerPub,
+                        addressV4 = v4,
+                        addressV6 = v6,
+                        clientId = clientId,
+                        reserved = reserved,
+                        registeredAt = System.currentTimeMillis()
+                    )
+                    if (!account.isValid) {
+                        lastErr = IllegalStateException("WARP 返回数据缺少必要字段")
+                        continue
+                    }
+
+                    // Best-effort enable WARP flag on the newly registered device
+                    enableWarpFlag(url, id, token)
+
+                    return@withContext Result.success(account)
+                } catch (ce: CancellationException) {
+                    throw ce
                 } catch (e: Exception) {
                     lastErr = e
                 }
             }
 
             Result.failure(lastErr ?: IllegalStateException("WARP 官方接口注册失败"))
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (t: Throwable) {
             Result.failure(t)
         }
     }
 
-    private fun enableWarpFlag(regBaseUrl: String, deviceId: String, token: String) {
+    private suspend fun enableWarpFlag(regBaseUrl: String, deviceId: String, token: String) {
         if (deviceId.isBlank() || token.isBlank()) return
         try {
             val mediaType = "application/json; charset=UTF-8".toMediaType()
@@ -206,7 +233,9 @@ class WarpRepository(private val store: PrefsStore) {
                 .header("Authorization", "Bearer $token")
                 .header("User-Agent", "okhttp/3.12.1")
                 .build()
-            client.newCall(req).execute().close()
+            client.newCall(req).useWarpReply { Unit }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (_: Throwable) {
             // Optional step; registration already enables WireGuard peer
         }
@@ -237,13 +266,13 @@ class WarpRepository(private val store: PrefsStore) {
         fullScan: Boolean,
         scope: String = "all",
         persistResult: Boolean = true,
-        verifyGoogle: Boolean = store.isGoogleConnectivityCheckEnabled(),
+        verifyGoogle: Boolean = store.isConnectivityCheckEnabled(),
         onProgress: (WarpScanProgress) -> Unit
     ): Result<List<WarpEndpoint>> = withContext(Dispatchers.IO) {
         try {
             check(NativeVpnCore.loaded) { "VPN 内核未加载" }
             val active = VpnRuntimeState.snapshot.value
-            val account = if (active.state == ConnectionState.CONNECTED && active.activeWarpEndpoint.isNotBlank()) {
+            val account = if (active.hasActiveWarp) {
                 getOrRegisterHelperAccount().getOrThrow()
             } else {
                 registerAccount().getOrThrow()
@@ -266,6 +295,7 @@ class WarpRepository(private val store: PrefsStore) {
                 fastPorts = !fullScan,
                 probeColo = true,
                 verifyGoogle = verifyGoogle,
+                connectivityUrl = store.getConnectivityUrl(),
                 verifyConcurrency = if (fullScan) 14 else 12,
                 verifyTimeoutMs = 3800,
                 concurrency = if (fullScan) 40 else 32,
@@ -273,50 +303,36 @@ class WarpRepository(private val store: PrefsStore) {
                 maxIps = maxIps
             )
 
-            val finalResult = scanLock.withLock {
-                coroutineScope {
-                    val owner = this
-                    val poller = launch(start = CoroutineStart.UNDISPATCHED) {
-                        try {
-                            while (isActive) {
-                                delay(200)
-                                onProgress(NativeVpnCore.getScanProgressParsed())
-                            }
-                        } finally {
-                            // The blocking JNI call cannot observe coroutine cancellation itself.
-                            if (!owner.isActive) cancelScan()
-                        }
-                    }
-                    try {
-                        NativeVpnCore.scanWarpEndpointsParsed(req)
-                    } finally {
-                        poller.cancel()
-                    }
-                }
+            val updates = WarpScanUpdates()
+            val finalResult = nativeScans.run(
+                poll = {
+                    val delta = NativeVpnCore.getScanProgressParsed(updates.revision)
+                    updates.accept(delta)?.let(onProgress)
+                },
+                pollDelayMs = updates::delayMs,
+                cancelNative = NativeVpnCore::cancelWarpScan
+            ) { id ->
+                NativeVpnCore.scanWarpEndpointsParsed(req.copy(scanId = id))
             }
+            currentCoroutineContext().ensureActive()
 
-            // Preserve the exact order reported by the native scanner (only deduplicate by IP)
-            val deduped = (finalResult.nodes ?: emptyList()).distinctBy { it.ip }
+            val nodes = finalResult.nodes.orEmpty()
 
-            if (persistResult && deduped.isNotEmpty()) {
+            if (persistResult && nodes.isNotEmpty()) {
                 withContext(Dispatchers.Main.immediate) {
                     if (!WarpScanCoordinator.state.value.isScanning) {
-                        store.saveWarpNodes(deduped)
-                        WarpScanCoordinator.syncExternalNodes(deduped)
+                        store.saveWarpNodes(nodes)
+                        WarpScanCoordinator.syncExternalNodes(nodes)
                     }
                 }
             }
-            onProgress(finalResult.copy(scanning = false, nodes = deduped, found = deduped.size.toLong()))
-            Result.success(deduped)
+            onProgress(finalResult.copy(scanning = false, nodes = nodes, found = nodes.size.toLong()))
+            Result.success(nodes)
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
             Result.failure(t)
         }
-    }
-
-    fun cancelScan() {
-        if (NativeVpnCore.loaded) NativeVpnCore.cancelWarpScan()
     }
 }
 
@@ -380,6 +396,8 @@ object WarpScanCoordinator {
         // Recreating the activity (e.g. rotation) is not another app launch.
         if (restoring && launched) return
         launched = true
+        // Opening the launcher while a tunnel is live is not a new selection.
+        if (!VpnRuntimeState.snapshot.value.state.allowsWarpRefresh(automatic = true)) return
         if (_state.value.isScanning) return
         store.resetWarpSelection()
         saveScrollPosition(0, 0)
@@ -387,10 +405,15 @@ object WarpScanCoordinator {
     }
 
     fun startScan(store: PrefsStore, warpRepo: WarpRepository, fullScan: Boolean, scope: String) {
+        if (!VpnRuntimeState.snapshot.value.state.allowsWarpRefresh(automatic = false)) return
+        beginScan(store, warpRepo, fullScan, scope)
+    }
+
+    private fun beginScan(store: PrefsStore, warpRepo: WarpRepository, fullScan: Boolean, scope: String) {
         ensureLoaded(store)
         if (_state.value.isScanning) return
         store.setWarpScanScope(scope)
-        val verifyGoogle = store.isGoogleConnectivityCheckEnabled()
+        val verifyGoogle = store.isConnectivityCheckEnabled()
         val gen = scanGeneration.incrementAndGet()
         preScanNodes = _state.value.nodes.ifEmpty { store.getWarpNodes() }
         _state.value = WarpScanUiState(
@@ -412,7 +435,9 @@ object WarpScanCoordinator {
                     val scanned = progress.scanned.toInt().coerceIn(0, total)
                     // The native list contains only completed checks, not raw handshake counts.
                     val nodes = progress.nodes.orEmpty()
-                    if (nodes.isNotEmpty() && nodes != _state.value.nodes) store.saveWarpNodes(nodes)
+                    // Make the first result available to offline list requests. Only
+                    // save again on completion or stop, not on each progress tick.
+                    if (nodes.isNotEmpty() && !_state.value.hasFreshNodes) store.saveWarpNodes(nodes)
                     val label = when (progress.phase) {
                         "verifying_google" -> "验证连通性"
                         "detecting_region" -> "识别地区"
@@ -445,6 +470,7 @@ object WarpScanCoordinator {
                 summaryText = message,
                 hasFreshNodes = fresh.isNotEmpty()
             )
+            preScanNodes = emptyList()
         }
     }
 
@@ -455,24 +481,35 @@ object WarpScanCoordinator {
     suspend fun takeForConnection(
         store: PrefsStore,
         repo: WarpRepository,
-        requireFresh: Boolean
+        requireFresh: Boolean,
+        serviceRequest: Boolean = false
     ): WarpEndpoint? = withContext(Dispatchers.Main.immediate) {
-        if (!state.value.isScanning && !requireFresh) {
-            if ((!store.isAutoLowestWarp() && store.getManualWarpNode() != null) ||
-                store.getWarpNodes().isNotEmpty()
-            ) return@withContext null
-            startScan(store, repo, fullScan = false, scope = store.getWarpScanScope())
+        if (!serviceRequest && !VpnRuntimeState.snapshot.value.allowsTemporaryWarp) {
+            throw IllegalStateException("VPN 连接已变更")
         }
-        val first = state.awaitFreshWarpNode()
-        if (state.value.isScanning) {
-            stopScan(store, repo, state.value.nodes, forConnection = true)
+        if (!state.value.isScanning && !requireFresh && store.getWarpNodes().isEmpty() &&
+            (store.isAutoLowestWarp() || store.getManualWarpNode() == null)
+        ) {
+            // Only the connection itself may start a missing first-hop scan while CONNECTING.
+            beginScan(store, repo, fullScan = false, scope = store.getWarpScanScope())
         }
+        val first = if (requireFresh || state.value.isScanning) state.awaitFreshWarpNode() else null
+        stopForConnection(store, reusePeer = true)
         first
+    }
+
+    suspend fun stopForConnection(
+        store: PrefsStore,
+        reusePeer: Boolean = false
+    ) = withContext(Dispatchers.Main.immediate) {
+        stopScan(store, state.value.nodes, forConnection = true)
+        // Even a manual node selection can have stopped the UI earlier. Always
+        // drain native activity, including that cached/manual fast path.
+        nativeScans.awaitIdle(reusePeer)
     }
 
     fun stopScan(
         store: PrefsStore,
-        warpRepo: WarpRepository,
         displayedNodes: List<WarpEndpoint>,
         forConnection: Boolean = false
     ) {
@@ -481,7 +518,6 @@ object WarpScanCoordinator {
         scanGeneration.incrementAndGet()
         activeJob?.cancel()
         activeJob = null
-        warpRepo.cancelScan()
         val fresh = if (current.hasFreshNodes) displayedNodes.ifEmpty { current.nodes } else emptyList()
         if (fresh.isNotEmpty()) store.saveWarpNodes(fresh)
         _state.value = current.copy(
@@ -494,6 +530,7 @@ object WarpScanCoordinator {
                 else -> "已停止 · ${summary(fresh)}"
             }
         )
+        preScanNodes = emptyList()
     }
 
     private fun summary(nodes: List<WarpEndpoint>): String =

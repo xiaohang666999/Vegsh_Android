@@ -94,6 +94,9 @@ type VpnEngine struct {
 	ovpnTun      *tunnel.TUN
 	tunFile      *os.File
 	activeMux    *TunnelMux
+	activePing   *activeProbe
+	// Only for temporary UI requests made before a VPN is connected.
+	warpHelpers map[*device.Device]context.CancelFunc
 
 	rxBytes atomic.Int64
 	txBytes atomic.Int64
@@ -101,27 +104,67 @@ type VpnEngine struct {
 
 var globalEngine = &VpnEngine{mode: "idle"}
 
-// getActiveWarpNet returns the live gVisor netstack.Net if a WARP netstack tunnel
-// (chain mode) is currently running, along with its WARP endpoint.
-func (e *VpnEngine) getActiveWarpNet() (*netstack.Net, string) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.running && e.wgNet != nil {
-		return e.wgNet, e.endpoint
-	}
-	return nil, ""
+// A list refresh may borrow the running WARP hop but must never close it or
+// initiate a competing session with its key. Only an offline request owns a
+// temporary device. Registration and Stop are serialized with engine startup.
+type warpRequestRoute struct {
+	net       *netstack.Net
+	endpoint  string
+	temporary *device.Device
+	owner     *VpnEngine
 }
 
-// nudgeWireGuardKeepalive asks the active direct WireGuard device to ensure its
-// session remains alive (helpful if a fallback helper reused the same key).
-func (e *VpnEngine) nudgeWireGuardKeepalive() {
-	e.mu.Lock()
-	dev := e.wgDevice
-	running := e.running && e.mode == "wireguard"
-	e.mu.Unlock()
-	if running && dev != nil {
-		_ = dev.Up()
+func (r *warpRequestRoute) close() {
+	if r == nil || r.temporary == nil {
+		return
 	}
+	r.temporary.Close()
+	r.owner.mu.Lock()
+	delete(r.owner.warpHelpers, r.temporary)
+	r.owner.mu.Unlock()
+}
+
+func (r *warpRequestRoute) label() string {
+	if r.temporary == nil {
+		return "当前 WARP (" + r.endpoint + ")"
+	}
+	return "WARP (" + r.endpoint + ")"
+}
+
+func (e *VpnEngine) warpForRequest(ctx context.Context, cancel context.CancelFunc, requireActive bool, cfg *WireGuardConfig) (*warpRequestRoute, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if e.running {
+		// Chain requests use WARP, never the Proton/OpenVPN exit mux.
+		if e.wgNet != nil {
+			return &warpRequestRoute{net: e.wgNet, endpoint: e.endpoint}, nil
+		}
+		// Direct WARP also has a netstack: share its active mux, just like
+		// the health check. No new registration, WireGuard handshake or key.
+		if (e.mode == "wireguard" || e.mode == "masque") && e.activeMux != nil && !e.activeMux.closed.Load() && e.activeMux.tnet != nil {
+			return &warpRequestRoute{net: e.activeMux.tnet, endpoint: e.endpoint}, nil
+		}
+	}
+	if requireActive || e.connecting || (e.running && e.mode != "vpngate") {
+		return nil, errors.New("当前 WARP 隧道不可用")
+	}
+	if cfg == nil || cfg.PrivateKey == "" || cfg.Endpoint == "" {
+		return nil, errors.New("缺少可用 WARP 配置")
+	}
+	// Only local device creation here. No DNS, connectivity check or remote
+	// response is awaited under the engine lock.
+	dev, tnet, err := startTempWarpNetstack(ctx, *cfg)
+	if err != nil {
+		return nil, err
+	}
+	if e.warpHelpers == nil {
+		e.warpHelpers = make(map[*device.Device]context.CancelFunc)
+	}
+	e.warpHelpers[dev] = cancel
+	return &warpRequestRoute{net: tnet, endpoint: cfg.Endpoint, temporary: dev, owner: e}, nil
 }
 
 func (e *VpnEngine) setPhase(myID uint64, phase string) {
@@ -489,11 +532,13 @@ type ChainVpnGateCandidate struct {
 }
 
 type ChainConnectRequest struct {
-	WarpConfig    WireGuardConfig         `json:"warpConfig"`
-	UseMasque     bool                    `json:"useMasque,omitempty"`
-	MasqueConfig  MasqueConfig            `json:"masqueConfig,omitempty"`
-	Candidates    []ChainVpnGateCandidate `json:"candidates"`
-	PingTimeoutMs int                     `json:"pingTimeoutMs"` // default 5000ms for Google 204
+	ConnectivityURL  string                  `json:"connectivityUrl"`
+	SkipConnectivity bool                    `json:"skipConnectivity"`
+	WarpConfig       WireGuardConfig         `json:"warpConfig"`
+	UseMasque        bool                    `json:"useMasque,omitempty"`
+	MasqueConfig     MasqueConfig            `json:"masqueConfig,omitempty"`
+	Candidates       []ChainVpnGateCandidate `json:"candidates"`
+	PingTimeoutMs    int                     `json:"pingTimeoutMs"` // default 5000ms for the URL check
 }
 
 type ChainConnectResponse struct {
@@ -514,9 +559,7 @@ func marshalChainResp(r ChainConnectResponse) string {
 }
 
 // PrepareChainWarpVpnGateAuto establishes Hop-1 WARP once, then tries each VPNGate
-// candidate in order: connects OpenVPN through WARP and pings Google's generate_204
-// endpoint INSIDE the tunnel. If handshake fails OR Google 204 times out, it
-// automatically switches to the next VPNGate candidate until one passes Google 204!
+// candidate in order. The optional URL check runs inside the exit tunnel.
 func (e *VpnEngine) PrepareChainWarpVpnGateAuto(reqJSON string) string {
 	var req ChainConnectRequest
 	if err := json.Unmarshal([]byte(reqJSON), &req); err != nil {
@@ -524,6 +567,14 @@ func (e *VpnEngine) PrepareChainWarpVpnGateAuto(reqJSON string) string {
 	}
 	if len(req.Candidates) == 0 {
 		return marshalChainResp(ChainConnectResponse{Error: "没有可用的 VPNGate 候选节点"})
+	}
+	var target *connectivityTarget
+	if !req.SkipConnectivity {
+		var err error
+		target, err = parseConnectivityURL(req.ConnectivityURL)
+		if err != nil {
+			return marshalChainResp(ChainConnectResponse{Error: err.Error()})
+		}
 	}
 	if req.PingTimeoutMs <= 0 {
 		req.PingTimeoutMs = 5000
@@ -682,24 +733,18 @@ func (e *VpnEngine) PrepareChainWarpVpnGateAuto(reqJSON string) string {
 	}
 	_ = probeConn.Close()
 
-	// Resolve www.google.com IPv4 once through WARP 1.1.1.1:53
-	warpResolver := &net.Resolver{
-		PreferGo: true,
-		Dial: func(c context.Context, network, address string) (net.Conn, error) {
-			proto := "udp"
-			if strings.HasPrefix(network, "tcp") {
-				proto = "tcp"
-			}
-			c1, e1 := tnet.DialContext(c, proto, "1.1.1.1:53")
-			if e1 == nil {
-				return c1, nil
-			}
-			return tnet.DialContext(c, proto, "8.8.8.8:53")
-		},
+	// Resolve once inside hop 1. Never retry another destination on DNS failure.
+	var checkIP string
+	if target != nil {
+		var err error
+		checkIP, err = target.resolve(rootCtx, makeNetstackDNSResolver(tnet))
+		if err != nil {
+			cleanupPending(dev)
+			e.setFailed(myID, err.Error())
+			return marshalChainResp(ChainConnectResponse{Error: err.Error()})
+		}
 	}
-	gstaticIP := resolveGstaticIPv4(rootCtx, warpResolver)
 
-	// Phase 2: Try candidates one by one until OpenVPN connects AND Google 204 passes!
 	total := len(req.Candidates)
 	pingTimeout := time.Duration(req.PingTimeoutMs) * time.Millisecond
 	var lastErrMsg string
@@ -758,11 +803,14 @@ func (e *VpnEngine) PrepareChainWarpVpnGateAuto(reqJSON string) string {
 			assigned = "10.211.1.2"
 		}
 
-		// Ping Google 204 INSIDE this OpenVPN tunnel!
-		e.setPhase(myID, fmt.Sprintf("链式第2跳 [%d/%d]：已连接 %s，正在测试 Google 204…", idx+1, total, label))
-		pingCtx, pingCancel := context.WithTimeout(rootCtx, pingTimeout)
-		rttMs, pingErr := probeOpenVPNGoogle204(pingCtx, ovpnTun, assigned, gstaticIP)
-		pingCancel()
+		rttMs := int64(-1)
+		var pingErr error
+		if target != nil {
+			e.setPhase(myID, fmt.Sprintf("链式第2跳 [%d/%d]：已连接 %s，正在测试连通性…", idx+1, total, label))
+			pingCtx, pingCancel := context.WithTimeout(rootCtx, pingTimeout)
+			rttMs, pingErr = probeOpenVPNConnectivity(pingCtx, ovpnTun, assigned, target, checkIP)
+			pingCancel()
+		}
 
 		if pingErr != nil {
 			go ovpnTun.Close()
@@ -775,12 +823,12 @@ func (e *VpnEngine) PrepareChainWarpVpnGateAuto(reqJSON string) string {
 				cleanupPending(dev)
 				return marshalChainResp(ChainConnectResponse{Error: "连接已取消", TriedCount: idx + 1})
 			}
-			lastErrMsg = fmt.Sprintf("%s (%s) Google 204 超时/失败: %v", label, epStr, pingErr)
-			e.setPhase(myID, fmt.Sprintf("[%d/%d] %s Google 204 超时，自动切换下一个节点…", idx+1, total, label))
+			lastErrMsg = fmt.Sprintf("%s (%s) 连通性测试失败: %v", label, epStr, pingErr)
+			e.setPhase(myID, fmt.Sprintf("[%d/%d] %s 连通性测试失败，自动切换下一个节点…", idx+1, total, label))
 			continue
 		}
 
-		// Google 204 PASSED! Commit this verified tunnel!
+		// Commit the selected tunnel.
 		e.mu.Lock()
 		if e.attemptID != myID {
 			e.mu.Unlock()
@@ -831,7 +879,7 @@ func (e *VpnEngine) PrepareChainWarpVpnGateAuto(reqJSON string) string {
 	}
 
 	cleanupPending(dev)
-	msg := fmt.Sprintf("已连续尝试 %d 个 VPNGate 节点，均未通过 Google 204 连通性测试（最后原因: %s）。建议先在「VPNGate」页点击「延迟测试」筛选可用节点。", total, lastErrMsg)
+	msg := fmt.Sprintf("已连续尝试 %d 个 VPNGate 节点，均不可用（最后原因: %s）。建议先在「VPNGate」页点击「延迟测试」筛选可用节点。", total, lastErrMsg)
 	e.setFailed(myID, msg)
 	return marshalChainResp(ChainConnectResponse{Error: msg, TriedCount: total})
 }
@@ -1065,6 +1113,7 @@ func (e *VpnEngine) handleTunnelDrop(myID uint64, reason string) {
 	wgDevice := e.wgDevice
 	masqueSess := e.masqueSess
 	activeMux := e.activeMux
+	e.cancelPingLocked()
 	e.cancel = nil
 	e.tunFile = nil
 	e.ovpnTun = nil
@@ -1116,13 +1165,15 @@ func (e *VpnEngine) setLastError(msg string) {
 }
 
 // Stop aborts any in-flight handshake AND tears down any active tunnel.
-// Guaranteed non-blocking (<5ms): releases e.mu before closing network handles
-// and runs slow device/tunnel teardown asynchronously.
+// Stop sending on auxiliary sessions before returning. Close network handles
+// outside e.mu and run heavier tunnel teardown asynchronously.
 func (e *VpnEngine) Stop() error {
 	e.mu.Lock()
 	e.attemptID++
 	connectCancel := e.connectCancel
 	cancel := e.cancel
+	helpers := e.warpHelpers
+	e.warpHelpers = nil
 	pendingConn := e.pendingConn
 	pendingDev := e.pendingDev
 	pendingMasque := e.pendingMasque
@@ -1132,6 +1183,7 @@ func (e *VpnEngine) Stop() error {
 	masqueSess := e.masqueSess
 	protonDevice := e.protonDevice
 	activeMux := e.activeMux
+	e.cancelPingLocked()
 
 	e.connectCancel = nil
 	e.cancel = nil
@@ -1154,6 +1206,15 @@ func (e *VpnEngine) Stop() error {
 	e.assignedIP = ""
 	e.mu.Unlock()
 
+	// Quiesce pre-connection refreshes, tests and verification proxies before
+	// the primary key is used again. The request owner closes its netstack
+	// after the readers have finished. Never tear down a borrowed device.
+	for dev, stop := range helpers {
+		if stop != nil {
+			stop()
+		}
+		_ = dev.Down()
+	}
 	// The app-scoped scanner has a separate lifetime. The next connection may
 	// already be waiting for its first peer while the old tunnel shuts down.
 	CancelWarpGoogleProbe()
@@ -1168,7 +1229,7 @@ func (e *VpnEngine) Stop() error {
 		_ = pendingConn.Close()
 	}
 
-	// Tear down heavier resources asynchronously so Stop() NEVER blocks the caller
+	// Close heavier resources asynchronously.
 	if activeMux != nil || tunFile != nil || ovpnTun != nil || pendingDev != nil || pendingMasque != nil || protonDevice != nil || wgDevice != nil || masqueSess != nil {
 		go func() {
 			if activeMux != nil {
@@ -1201,7 +1262,11 @@ func (e *VpnEngine) Stop() error {
 	return nil
 }
 
-func (e *VpnEngine) GetStats() EngineStats {
+func (e *VpnEngine) GetStats() EngineStats { return e.stats(true) }
+
+// Status/phase readers must not serialize WireGuard keys and counters just to
+// check that a tunnel is alive. Only the visible traffic view needs IpcGet.
+func (e *VpnEngine) stats(includeTraffic bool) EngineStats {
 	e.mu.Lock()
 	running := e.running
 	connecting := e.connecting
@@ -1223,7 +1288,7 @@ func (e *VpnEngine) GetStats() EngineStats {
 	if mode == "chain_warp_proton" && protonDev != nil {
 		statsDev = protonDev
 	}
-	if running && (mode == "wireguard" || mode == "chain_warp_proton") && statsDev != nil {
+	if includeTraffic && running && (mode == "wireguard" || mode == "chain_warp_proton") && statsDev != nil {
 		if ipc, err := statsDev.IpcGet(); err == nil {
 			for _, line := range strings.Split(ipc, "\n") {
 				if strings.HasPrefix(line, "rx_bytes=") {
@@ -1271,7 +1336,7 @@ func extractIPString(addr net.Addr) string {
 }
 
 // GetStatsJSON returns JSON-encoded EngineStats.
-func GetStatsJSON() string {
-	b, _ := json.Marshal(globalEngine.GetStats())
+func GetStatsJSON(includeTraffic bool) string {
+	b, _ := json.Marshal(globalEngine.stats(includeTraffic))
 	return string(b)
 }

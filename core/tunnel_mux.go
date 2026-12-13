@@ -1,9 +1,7 @@
 package main
 
 import (
-	"bufio"
 	"context"
-	"crypto/tls"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -29,7 +27,7 @@ type muxFlowKey struct {
 
 // extractMuxFlowKey extracts the 4-tuple (proto, remoteIP, remotePort, localPort)
 // for IPv4/IPv6 TCP & UDP packets so internal netstack traffic (LAN proxy &
-// active-tunnel Google 204 health checks) can safely share the active VPN tunnel
+// active-tunnel health checks) can safely share the active VPN tunnel
 // alongside Android's system TUN with zero port/key collisions.
 func extractMuxFlowKey(pkt []byte, uplink bool) (muxFlowKey, bool) {
 	if len(pkt) < 20 {
@@ -91,7 +89,7 @@ func extractMuxFlowKey(pkt []byte, uplink bool) (muxFlowKey, bool) {
 
 // TunnelMux multiplexes an internal gVisor netstack onto the active VPN tunnel
 // (WireGuard, AWG, MASQUE, OpenVPN, or Proton) so both LAN proxy clients and
-// live active-tunnel Google 204 health checks route directly through the active VPN.
+// live active-tunnel health checks route directly through the active VPN.
 type TunnelMux struct {
 	netTun   tun.Device
 	tnet     *netstack.Net
@@ -327,7 +325,7 @@ func WrapTunWithMux(real tun.Device, mux *TunnelMux) tun.Device {
 		}
 	}()
 
-	// Reader 2: Internal netstack (LAN proxy & active 204 ping) -> WireGuard device
+	// Reader 2: Internal netstack (LAN proxy & active health check) -> WireGuard device
 	go func() {
 		bufs := [][]byte{make([]byte, 65535)}
 		sizes := []int{0}
@@ -462,73 +460,61 @@ type ActivePingResponse struct {
 	Error string `json:"error,omitempty"`
 }
 
-// PingActiveTunnelGoogle204 executes a real HTTPS GET https://www.google.com/generate_204
-// inside the currently active VPN tunnel (Zero extra tunnel / Zero key collision).
-func (e *VpnEngine) PingActiveTunnelGoogle204(timeoutMs int) string {
+// The active check borrows the connected mux. Changing the URL, disabling
+// checks or retiring a tunnel cancels only this check, never the VPN itself.
+type activeProbe struct{ cancel context.CancelFunc }
+
+func (e *VpnEngine) cancelPingLocked() {
+	if e.activePing != nil {
+		e.activePing.cancel()
+		e.activePing = nil
+	}
+}
+
+func (e *VpnEngine) CancelActivePing() {
+	e.mu.Lock()
+	e.cancelPingLocked()
+	e.mu.Unlock()
+}
+
+func (e *VpnEngine) PingActiveConnectivity(rawURL string, timeoutMs int) string {
+	reply := func(ms int64, err error) string {
+		result := ActivePingResponse{OK: err == nil, RttMs: ms}
+		if err != nil {
+			result.Error = err.Error()
+		}
+		b, _ := json.Marshal(result)
+		return string(b)
+	}
+	target, err := parseConnectivityURL(rawURL)
+	if err != nil {
+		return reply(-1, err)
+	}
 	if timeoutMs <= 0 {
 		timeoutMs = 4500
 	}
 	e.mu.Lock()
-	running := e.running
 	mux := e.activeMux
-	e.mu.Unlock()
-
-	if !running || mux == nil {
-		b, _ := json.Marshal(ActivePingResponse{OK: false, RttMs: -1, Error: "VPN 未连接"})
-		return string(b)
+	if !e.running || mux == nil || mux.closed.Load() {
+		e.mu.Unlock()
+		return reply(-1, errors.New("VPN 未连接"))
 	}
-
+	e.cancelPingLocked()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutMs)*time.Millisecond)
-	defer cancel()
-
-	targetIP := resolveGstaticIPv4(ctx, mux.resolver)
-	start := time.Now()
-	rawConn, err := mux.tnet.DialContext(ctx, "tcp", net.JoinHostPort(targetIP, "443"))
+	p := &activeProbe{cancel: cancel}
+	e.activePing = p
+	e.mu.Unlock()
+	defer func() {
+		cancel()
+		e.mu.Lock()
+		if e.activePing == p {
+			e.activePing = nil
+		}
+		e.mu.Unlock()
+	}()
+	ip, err := target.resolve(ctx, mux.resolver)
 	if err != nil {
-		b, _ := json.Marshal(ActivePingResponse{OK: false, RttMs: -1, Error: err.Error()})
-		return string(b)
+		return reply(-1, err)
 	}
-	defer rawConn.Close()
-
-	if dl, ok := ctx.Deadline(); ok {
-		_ = rawConn.SetDeadline(dl)
-	} else {
-		_ = rawConn.SetDeadline(time.Now().Add(4 * time.Second))
-	}
-
-	tlsConn := tls.Client(rawConn, &tls.Config{
-		ServerName:         "www.google.com",
-		InsecureSkipVerify: true,
-		MinVersion:         tls.VersionTLS12,
-	})
-	if err := tlsConn.HandshakeContext(ctx); err != nil {
-		b, _ := json.Marshal(ActivePingResponse{OK: false, RttMs: -1, Error: "TLS: " + err.Error()})
-		return string(b)
-	}
-	defer tlsConn.Close()
-
-	reqStr := "GET /generate_204 HTTP/1.1\r\nHost: www.google.com\r\nUser-Agent: Mozilla/5.0\r\nConnection: close\r\n\r\n"
-	if _, err := tlsConn.Write([]byte(reqStr)); err != nil {
-		b, _ := json.Marshal(ActivePingResponse{OK: false, RttMs: -1, Error: err.Error()})
-		return string(b)
-	}
-
-	br := bufio.NewReader(tlsConn)
-	statusLine, err := br.ReadString('\n')
-	if err != nil {
-		b, _ := json.Marshal(ActivePingResponse{OK: false, RttMs: -1, Error: err.Error()})
-		return string(b)
-	}
-	statusLine = strings.TrimSpace(statusLine)
-	if !strings.Contains(statusLine, "204") && !strings.Contains(statusLine, "200") {
-		b, _ := json.Marshal(ActivePingResponse{OK: false, RttMs: -1, Error: statusLine})
-		return string(b)
-	}
-
-	rtt := time.Since(start).Milliseconds()
-	if rtt <= 0 {
-		rtt = 1
-	}
-	b, _ := json.Marshal(ActivePingResponse{OK: true, RttMs: rtt})
-	return string(b)
+	return reply(target.probe(ctx, mux, ip, false))
 }

@@ -1,9 +1,7 @@
 package main
 
 import (
-	"bufio"
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,50 +14,20 @@ import (
 
 	"github.com/ooni/minivpn/pkg/config"
 	"github.com/ooni/minivpn/pkg/tunnel"
-	"golang.zx2c4.com/wireguard/conn"
-	"golang.zx2c4.com/wireguard/device"
 	"golang.zx2c4.com/wireguard/tun/netstack"
 )
 
-const defaultGoogle204FallbackIP = "142.250.196.132"
-
-// resolveGstaticIPv4 resolves www.google.com via 1.1.1.1 inside WARP (or direct resolver)
-// so Google 204 probes always hit a fresh www.google.com IPv4 without DNS poisoning.
-func resolveGstaticIPv4(ctx context.Context, resolver *net.Resolver) string {
-	if resolver == nil {
-		resolver = net.DefaultResolver
-	}
-	for _, host := range []string{"www.google.com"} {
-		rCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
-		ips, err := resolver.LookupHost(rCtx, host)
-		cancel()
-		if err == nil {
-			for _, ipStr := range ips {
-				if p := net.ParseIP(ipStr); p != nil && p.To4() != nil {
-					return p.To4().String()
-				}
-			}
-		}
-	}
-	return defaultGoogle204FallbackIP
-}
-
-// probeOpenVPNGoogle204 attaches an ephemeral userspace netstack TUN onto an
-// already-connected minivpn OpenVPN TUN, executes a real HTTPS GET
-// `https://www.google.com/generate_204` through the tunnel, verifies HTTP 204,
-// and cleanly detaches (leaving ovpnTun completely intact and reusable!).
-func probeOpenVPNGoogle204(
+// Probe on a temporary IP stack attached to the established OpenVPN tunnel.
+func probeOpenVPNConnectivity(
 	ctx context.Context,
 	ovpnTun *tunnel.TUN,
 	assignedIP string,
-	targetIPv4 string,
+	target *connectivityTarget,
+	ip string,
 ) (int64, error) {
 	localAddr, err := netip.ParseAddr(strings.TrimSpace(assignedIP))
 	if err != nil || !localAddr.Is4() {
 		localAddr = netip.MustParseAddr("10.211.1.2")
-	}
-	if targetIPv4 == "" {
-		targetIPv4 = defaultGoogle204FallbackIP
 	}
 
 	netTun, tnet, err := netstack.CreateNetTUN(
@@ -132,55 +100,11 @@ func probeOpenVPNGoogle204(
 	}
 	defer detach()
 
-	start := time.Now()
-	tcpConn, err := tnet.DialContext(ctx, "tcp", net.JoinHostPort(targetIPv4, "443"))
-	if err != nil {
-		return -1, fmt.Errorf("google 204 tcp dial failed: %w", err)
-	}
-	defer tcpConn.Close()
-
-	if dl, ok := ctx.Deadline(); ok {
-		_ = tcpConn.SetDeadline(dl)
-	} else {
-		_ = tcpConn.SetDeadline(time.Now().Add(5 * time.Second))
-	}
-
-	tlsConn := tls.Client(tcpConn, &tls.Config{
-		ServerName:         "www.google.com",
-		InsecureSkipVerify: true,
-	})
-	if err := tlsConn.HandshakeContext(ctx); err != nil {
-		return -1, fmt.Errorf("google 204 tls handshake failed: %w", err)
-	}
-	defer tlsConn.Close()
-
-	reqStr := "GET /generate_204 HTTP/1.1\r\n" +
-		"Host: www.google.com\r\n" +
-		"User-Agent: Mozilla/5.0 (Linux; Android 14)\r\n" +
-		"Connection: close\r\n\r\n"
-	if _, err := tlsConn.Write([]byte(reqStr)); err != nil {
-		return -1, fmt.Errorf("google 204 write failed: %w", err)
-	}
-
-	br := bufio.NewReaderSize(tlsConn, 1024)
-	statusLine, err := br.ReadString('\n')
-	if err != nil {
-		return -1, fmt.Errorf("google 204 read failed: %w", err)
-	}
-	statusLine = strings.TrimSpace(statusLine)
-	if !strings.Contains(statusLine, " 204") {
-		return -1, fmt.Errorf("google 204 unexpected status: %s", statusLine)
-	}
-
-	ms := time.Since(start).Milliseconds()
-	if ms < 1 {
-		ms = 1
-	}
-	return ms, nil
+	return target.probe(ctx, tnet, ip, true)
 }
 
 // =========================================================================
-// Parallel 20-worker VPNGate Google 204 Latency Tester
+// Parallel 20-worker VPNGate connectivity/latency tester
 // =========================================================================
 
 type VpnGateTestTarget struct {
@@ -192,9 +116,9 @@ type VpnGateTestTarget struct {
 }
 
 type VpnGateTestRequest struct {
+	ConnectivityURL    string              `json:"connectivityUrl"`
 	UseWarp            bool                `json:"useWarp"`
 	PreferActiveTunnel bool                `json:"preferActiveTunnel"`
-	ReusedPrimaryKey   bool                `json:"reusedPrimaryKey"`
 	WarpConfig         WireGuardConfig     `json:"warpConfig"`
 	Nodes              []VpnGateTestTarget `json:"nodes"`
 	Concurrency        int                 `json:"concurrency"` // default 20
@@ -203,7 +127,7 @@ type VpnGateTestRequest struct {
 
 type VpnGate204Result struct {
 	Key   string `json:"key"`
-	RttMs int64  `json:"rttMs"` // >0 = passed Google 204, -1 = failed/timeout
+	RttMs int64  `json:"rttMs"` // >0 = passed the configured URL, -1 = failed/timeout
 	Error string `json:"error,omitempty"`
 }
 
@@ -250,6 +174,11 @@ func RunVpnGate204Tests(reqJSON string) string {
 		return string(b)
 	}
 
+	check, err := parseConnectivityURL(req.ConnectivityURL)
+	if err != nil {
+		b, _ := json.Marshal(VpnGateTestProgress{Error: err.Error()})
+		return string(b)
+	}
 	CancelVpnGateTest()
 
 	if len(req.Nodes) == 0 {
@@ -285,119 +214,37 @@ func RunVpnGate204Tests(reqJSON string) string {
 		vgTestMu.Lock()
 		vgTestState.Testing = false
 		if vgTestState.Error == "" {
-			vgTestState.Phase = fmt.Sprintf("测试完成：%d/%d 通过 Google 204", vgTestState.Passed, vgTestState.Total)
+			vgTestState.Phase = fmt.Sprintf("测试完成：%d/%d 通过连通性测试", vgTestState.Passed, vgTestState.Total)
 		}
 		vgTestMu.Unlock()
 	}()
 
 	var dialFn func(ctx context.Context, network, addr string) (net.Conn, error)
 	var resolver *net.Resolver
-	var cleanupWarp func()
 	routeDesc := "直连网络"
-
-	makeNetstackResolver := func(tnet *netstack.Net) *net.Resolver {
-		return &net.Resolver{
-			PreferGo: true,
-			Dial: func(c context.Context, network, address string) (net.Conn, error) {
-				proto := "udp"
-				if strings.HasPrefix(network, "tcp") {
-					proto = "tcp"
-				}
-				c1, e1 := tnet.DialContext(c, proto, "1.1.1.1:53")
-				if e1 == nil {
-					return c1, nil
-				}
-				return tnet.DialContext(c, proto, "8.8.8.8:53")
-			},
-		}
-	}
-
-	if req.PreferActiveTunnel {
-		if activeNet, activeEp := globalEngine.getActiveWarpNet(); activeNet != nil {
-			dialFn = activeNet.DialContext
-			resolver = makeNetstackResolver(activeNet)
-			routeDesc = "当前连接的 WARP (" + activeEp + ")"
-		}
-	}
-
-	if dialFn == nil && req.UseWarp && req.WarpConfig.Endpoint != "" && req.WarpConfig.PrivateKey != "" {
-		uapi, err := buildWireGuardUAPI(req.WarpConfig)
+	if req.UseWarp || req.PreferActiveTunnel {
+		route, err := globalEngine.warpForRequest(ctx, cancel, req.PreferActiveTunnel, &req.WarpConfig)
 		if err != nil {
 			vgTestMu.Lock()
-			vgTestState.Error = "WARP 配置无效: " + err.Error()
+			vgTestState.Error = err.Error()
 			vgTestMu.Unlock()
 			return GetVpnGateTestProgressJSON()
 		}
-		localV4 := req.WarpConfig.AddressV4
-		if localV4 == "" {
-			localV4 = "172.16.0.2"
-		}
-		localAddrs := []netip.Addr{netip.MustParseAddr(localV4)}
-		if req.WarpConfig.AddressV6 != "" {
-			if a6, err := netip.ParseAddr(req.WarpConfig.AddressV6); err == nil {
-				localAddrs = append(localAddrs, a6)
+		defer route.close()
+		if route.temporary != nil {
+			pCtx, pCancel := context.WithTimeout(ctx, 5*time.Second)
+			pc, perr := route.net.DialContext(pCtx, "tcp", "1.1.1.1:80")
+			pCancel()
+			if perr != nil {
+				vgTestMu.Lock()
+				vgTestState.Error = fmt.Sprintf("WARP 测速通道 (%s) 无法连通，请先扫描可用 WARP 节点", route.endpoint)
+				vgTestMu.Unlock()
+				return GetVpnGateTestProgressJSON()
 			}
+			_ = pc.Close()
 		}
-		dnsAddrs := []netip.Addr{netip.MustParseAddr("1.1.1.1"), netip.MustParseAddr("1.0.0.1")}
-		mtu := req.WarpConfig.MTU
-		if mtu <= 0 {
-			mtu = 1280
-		}
-
-		netTun, tnet, err := netstack.CreateNetTUN(localAddrs, dnsAddrs, mtu)
-		if err != nil {
-			vgTestMu.Lock()
-			vgTestState.Error = "创建 WARP 测速网络栈失败: " + err.Error()
-			vgTestMu.Unlock()
-			return GetVpnGateTestProgressJSON()
-		}
-		bind := NewWarpBind(conn.NewDefaultBind(), req.WarpConfig.Reserved, req.WarpConfig.awgOptions())
-		dev := device.NewDevice(netTun, bind, device.NewLogger(device.LogLevelSilent, ""))
-		if err := dev.IpcSet(uapi); err != nil {
-			dev.Close()
-			vgTestMu.Lock()
-			vgTestState.Error = "WARP 测速 IPC 失败: " + err.Error()
-			vgTestMu.Unlock()
-			return GetVpnGateTestProgressJSON()
-		}
-		if err := dev.Up(); err != nil {
-			dev.Close()
-			vgTestMu.Lock()
-			vgTestState.Error = "WARP 测速隧道启动失败: " + err.Error()
-			vgTestMu.Unlock()
-			return GetVpnGateTestProgressJSON()
-		}
-
-		// Quick 5s verification that WARP Hop-1 is alive before launching 20 workers
-		pCtx, pCancel := context.WithTimeout(ctx, 5*time.Second)
-		pc, perr := tnet.DialContext(pCtx, "tcp", "1.1.1.1:80")
-		pCancel()
-		if perr != nil {
-			go dev.Close()
-			vgTestMu.Lock()
-			vgTestState.Error = fmt.Sprintf("WARP 测速通道 (%s) 无法连通，请先扫描可用 WARP 节点", req.WarpConfig.Endpoint)
-			vgTestMu.Unlock()
-			return GetVpnGateTestProgressJSON()
-		}
-		_ = pc.Close()
-
-		cleanupWarp = func() {
-			go func() {
-				dev.Close()
-				if req.ReusedPrimaryKey {
-					globalEngine.nudgeWireGuardKeepalive()
-				}
-			}()
-		}
-		defer cleanupWarp()
-
-		dialFn = tnet.DialContext
-		resolver = makeNetstackResolver(tnet)
-		if req.PreferActiveTunnel {
-			routeDesc = "当前连接的 WARP (" + req.WarpConfig.Endpoint + ")"
-		} else {
-			routeDesc = "WARP 隧道 (" + req.WarpConfig.Endpoint + ")"
-		}
+		dialFn, resolver = route.net.DialContext, makeNetstackDNSResolver(route.net)
+		routeDesc = route.label()
 	}
 
 	if dialFn == nil {
@@ -406,11 +253,18 @@ func RunVpnGate204Tests(reqJSON string) string {
 		resolver = net.DefaultResolver
 	}
 
-	gstaticIP := resolveGstaticIPv4(ctx, resolver)
+	ip, err := check.resolve(ctx, resolver)
+	if err != nil {
+		vgTestMu.Lock()
+		vgTestState.Error = err.Error()
+		vgTestMu.Unlock()
+		return GetVpnGateTestProgressJSON()
+	}
+	workers := min(req.Concurrency, len(req.Nodes))
 
 	vgTestMu.Lock()
 	vgTestState.RouteDesc = routeDesc
-	vgTestState.Phase = fmt.Sprintf("20 并发测试 Google 204 中 (0/%d)…", len(req.Nodes))
+	vgTestState.Phase = fmt.Sprintf("正在测试连通性（%d 并发，0/%d）…", workers, len(req.Nodes))
 	vgTestMu.Unlock()
 
 	jobs := make(chan VpnGateTestTarget, len(req.Nodes))
@@ -421,11 +275,6 @@ func RunVpnGate204Tests(reqJSON string) string {
 
 	perNodeTimeout := time.Duration(req.TimeoutMs) * time.Millisecond
 	var wg sync.WaitGroup
-	workers := req.Concurrency
-	if workers > len(req.Nodes) {
-		workers = len(req.Nodes)
-	}
-
 	for w := 0; w < workers; w++ {
 		wg.Add(1)
 		go func() {
@@ -434,7 +283,7 @@ func RunVpnGate204Tests(reqJSON string) string {
 				if ctx.Err() != nil {
 					return
 				}
-				rtt, errMsg := testSingleVpnGate204(ctx, dialFn, target.OvpnDecoded, gstaticIP, perNodeTimeout)
+				rtt, errMsg := testSingleVpnGate204(ctx, dialFn, target.OvpnDecoded, check, ip, perNodeTimeout)
 				vgTestMu.Lock()
 				vgTestState.Tested++
 				if rtt > 0 {
@@ -446,7 +295,7 @@ func RunVpnGate204Tests(reqJSON string) string {
 					Error: errMsg,
 				})
 				vgTestState.Phase = fmt.Sprintf(
-					"20 并发测试 Google 204：%d/%d（已通过 %d 个）",
+					"连通性测试：%d/%d（已通过 %d 个）",
 					vgTestState.Tested, vgTestState.Total, vgTestState.Passed,
 				)
 				vgTestMu.Unlock()
@@ -477,7 +326,7 @@ func testSingleVpnGate204(
 	parentCtx context.Context,
 	dialFn func(ctx context.Context, network, addr string) (net.Conn, error),
 	ovpnRaw string,
-	gstaticIP string,
+	target *connectivityTarget, ip string,
 	totalTimeout time.Duration,
 ) (int64, string) {
 	opts, err := ParseOpenVPNConfig(ovpnRaw)
@@ -511,9 +360,9 @@ func testSingleVpnGate204(
 		assignedIP = "10.211.1.2"
 	}
 
-	// Phase 2: Real HTTPS GET https://www.google.com/generate_204 inside the OpenVPN TUN
+	// Phase 2: Check the configured URL inside the OpenVPN TUN
 	pingCtx, pingCancel := context.WithTimeout(nodeCtx, 4500*time.Millisecond)
-	rttMs, err := probeOpenVPNGoogle204(pingCtx, ovpnTun, assignedIP, gstaticIP)
+	rttMs, err := probeOpenVPNConnectivity(pingCtx, ovpnTun, assignedIP, target, ip)
 	pingCancel()
 	if err != nil {
 		return -1, err.Error()
@@ -522,12 +371,13 @@ func testSingleVpnGate204(
 }
 
 // =========================================================================
-// Single WARP Node Google 204 Connectivity Probe (for auto-failover connect)
+// Single WARP node connectivity probe (for auto-failover connect)
 // =========================================================================
 
 type WarpGoogleProbeRequest struct {
-	WarpConfig WireGuardConfig `json:"warpConfig"`
-	TimeoutMs  int             `json:"timeoutMs"`
+	ConnectivityURL string          `json:"connectivityUrl"`
+	WarpConfig      WireGuardConfig `json:"warpConfig"`
+	TimeoutMs       int             `json:"timeoutMs"`
 }
 
 type WarpGoogleProbeResponse struct {
@@ -550,13 +400,18 @@ func CancelWarpGoogleProbe() {
 }
 
 // ProbeWarpGoogle204 brings up a temporary userspace WARP netstack for one endpoint,
-// executes a real HTTPS GET https://www.google.com/generate_204 inside the tunnel,
+// checks the configured URL inside the tunnel,
 // and synchronously tears down the temporary WireGuard device before returning so
 // the caller can immediately attach the real TUN (or fail over to the next node).
 func ProbeWarpGoogle204(reqJSON string) string {
 	var req WarpGoogleProbeRequest
 	if err := json.Unmarshal([]byte(reqJSON), &req); err != nil {
 		b, _ := json.Marshal(WarpGoogleProbeResponse{OK: false, RttMs: -1, Error: "invalid probe request: " + err.Error()})
+		return string(b)
+	}
+	target, err := parseConnectivityURL(req.ConnectivityURL)
+	if err != nil {
+		b, _ := json.Marshal(WarpGoogleProbeResponse{RttMs: -1, Error: err.Error()})
 		return string(b)
 	}
 	if req.WarpConfig.PrivateKey == "" || req.WarpConfig.Endpoint == "" {
@@ -595,55 +450,10 @@ func ProbeWarpGoogle204(reqJSON string) string {
 	// Close synchronously before returning so real StartWireGuard never collides on the same key
 	defer dev.Close()
 
-	resolver := makeNetstackDNSResolver(tnet)
-	targetIP := resolveGstaticIPv4(ctx, resolver)
-
-	start := time.Now()
-	rawConn, err := tnet.DialContext(ctx, "tcp", net.JoinHostPort(targetIP, "443"))
+	rttMs, err := target.probeInTunnel(ctx, tnet, false)
 	if err != nil {
-		b, _ := json.Marshal(WarpGoogleProbeResponse{OK: false, RttMs: -1, Error: "无法连接 Google: " + err.Error()})
+		b, _ := json.Marshal(WarpGoogleProbeResponse{RttMs: -1, Error: err.Error()})
 		return string(b)
-	}
-	defer rawConn.Close()
-
-	if dl, ok := ctx.Deadline(); ok {
-		_ = rawConn.SetDeadline(dl)
-	} else {
-		_ = rawConn.SetDeadline(time.Now().Add(4 * time.Second))
-	}
-
-	tlsConn := tls.Client(rawConn, &tls.Config{
-		ServerName:         "www.google.com",
-		InsecureSkipVerify: true, // Safe across Android 14+ APEX CA store quirks inside Go CGO
-		MinVersion:         tls.VersionTLS12,
-	})
-	if err := tlsConn.HandshakeContext(ctx); err != nil {
-		b, _ := json.Marshal(WarpGoogleProbeResponse{OK: false, RttMs: -1, Error: "Google TLS 握手失败: " + err.Error()})
-		return string(b)
-	}
-	defer tlsConn.Close()
-
-	reqStr := "GET /generate_204 HTTP/1.1\r\nHost: www.google.com\r\nUser-Agent: Mozilla/5.0\r\nConnection: close\r\n\r\n"
-	if _, err := tlsConn.Write([]byte(reqStr)); err != nil {
-		b, _ := json.Marshal(WarpGoogleProbeResponse{OK: false, RttMs: -1, Error: "发送 Google 请求失败: " + err.Error()})
-		return string(b)
-	}
-
-	br := bufio.NewReader(tlsConn)
-	statusLine, err := br.ReadString('\n')
-	if err != nil {
-		b, _ := json.Marshal(WarpGoogleProbeResponse{OK: false, RttMs: -1, Error: "读取 Google 响应失败: " + err.Error()})
-		return string(b)
-	}
-	statusLine = strings.TrimSpace(statusLine)
-	if !strings.Contains(statusLine, "204") && !strings.Contains(statusLine, "200") {
-		b, _ := json.Marshal(WarpGoogleProbeResponse{OK: false, RttMs: -1, Error: "Google 返回异常状态: " + statusLine})
-		return string(b)
-	}
-
-	rttMs := time.Since(start).Milliseconds()
-	if rttMs <= 0 {
-		rttMs = 1
 	}
 	b, _ := json.Marshal(WarpGoogleProbeResponse{OK: true, RttMs: rttMs})
 	return string(b)

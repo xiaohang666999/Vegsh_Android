@@ -5,14 +5,14 @@
 
 extern char* VegshGenerateKeyPair(void);
 extern char* VegshScanWarpEndpoints(char* req);
-extern char* VegshGetScanProgress(void);
-extern void VegshCancelWarpScan(void);
+extern char* VegshGetScanProgress(long long since);
+extern void VegshCancelWarpScan(long long scanID);
 extern char* VegshStartWireGuard(int tunFd, char* cfg);
 extern char* VegshPrepareChainWarpVpnGate(char* wgCfg, char* ovpn);
 extern char* VegshPrepareDirectVpnGate(char* ovpn);
 extern char* VegshAttachTunToOpenVPN(int tunFd);
 extern char* VegshStopVpn(void);
-extern char* VegshGetStats(void);
+extern char* VegshGetStats(int traffic);
 extern char* VegshFetchVpnGateNodes(char* req);
 extern char* VegshPrepareChainWarpVpnGateAuto(char* req);
 extern char* VegshTestVpnGate204(char* req);
@@ -29,7 +29,8 @@ extern char* VegshProbeMasqueGoogle204(char* req);
 extern char* VegshStartMasque(int tunFd, char* cfg);
 extern char* VegshStartLanProxy(int port);
 extern void VegshStopLanProxy(void);
-extern char* VegshPingActiveGoogle204(int timeoutMs);
+extern char* VegshPingActiveConnectivity(char* url, int timeoutMs);
+extern void VegshCancelActivePing(void);
 
 static jstring cstr_to_jstring_and_free(JNIEnv* env, char* s) {
     if (s == NULL) {
@@ -56,16 +57,16 @@ Java_com_vegsh_vpn_core_NativeVpnCore_scanWarpEndpoints(JNIEnv* env, jobject thi
 }
 
 JNIEXPORT jstring JNICALL
-Java_com_vegsh_vpn_core_NativeVpnCore_getScanProgress(JNIEnv* env, jobject thiz) {
+Java_com_vegsh_vpn_core_NativeVpnCore_getScanProgress(JNIEnv* env, jobject thiz, jlong since) {
     (void)thiz;
-    return cstr_to_jstring_and_free(env, VegshGetScanProgress());
+    return cstr_to_jstring_and_free(env, VegshGetScanProgress((long long)since));
 }
 
 JNIEXPORT void JNICALL
-Java_com_vegsh_vpn_core_NativeVpnCore_cancelWarpScan(JNIEnv* env, jobject thiz) {
+Java_com_vegsh_vpn_core_NativeVpnCore_cancelWarpScan(JNIEnv* env, jobject thiz, jlong scanID) {
     (void)env;
     (void)thiz;
-    VegshCancelWarpScan();
+    VegshCancelWarpScan((long long)scanID);
 }
 
 JNIEXPORT jstring JNICALL
@@ -110,9 +111,9 @@ Java_com_vegsh_vpn_core_NativeVpnCore_stopVpn(JNIEnv* env, jobject thiz) {
 }
 
 JNIEXPORT jstring JNICALL
-Java_com_vegsh_vpn_core_NativeVpnCore_getStats(JNIEnv* env, jobject thiz) {
+Java_com_vegsh_vpn_core_NativeVpnCore_getStats(JNIEnv* env, jobject thiz, jboolean traffic) {
     (void)thiz;
-    return cstr_to_jstring_and_free(env, VegshGetStats());
+    return cstr_to_jstring_and_free(env, VegshGetStats((int)traffic));
 }
 
 JNIEXPORT jstring JNICALL
@@ -245,8 +246,19 @@ Java_com_vegsh_vpn_core_NativeVpnCore_stopLanProxy(JNIEnv* env, jobject thiz) {
 }
 
 JNIEXPORT jstring JNICALL
-Java_com_vegsh_vpn_core_NativeVpnCore_pingActiveGoogle204(JNIEnv* env, jobject thiz, jint timeoutMs) {
+Java_com_vegsh_vpn_core_NativeVpnCore_pingActiveConnectivity(JNIEnv* env, jobject thiz, jstring url, jint timeoutMs) {
     (void)thiz;
-    return cstr_to_jstring_and_free(env, VegshPingActiveGoogle204((int)timeoutMs));
+    const char* address = (*env)->GetStringUTFChars(env, url, NULL);
+    if (address == NULL) return NULL;
+    char* result = VegshPingActiveConnectivity((char*)address, (int)timeoutMs);
+    (*env)->ReleaseStringUTFChars(env, url, address);
+    return cstr_to_jstring_and_free(env, result);
+}
+
+JNIEXPORT void JNICALL
+Java_com_vegsh_vpn_core_NativeVpnCore_cancelActivePing(JNIEnv* env, jobject thiz) {
+    (void)env;
+    (void)thiz;
+    VegshCancelActivePing();
 }
 

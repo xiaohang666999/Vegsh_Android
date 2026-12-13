@@ -1,16 +1,17 @@
 package com.vegsh.vpn.data
 
 import com.vegsh.vpn.core.NativeVpnCore
-import com.vegsh.vpn.vpn.ConnectionState
 import com.vegsh.vpn.vpn.VpnRuntimeState
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
 class ProtonHumanVerificationException(
     val challenge: ProtonHumanVerificationChallenge,
     val routeDesc: String,
     val warpConfigUsed: WireGuardNativeConfig?,
-    val reusedPrimaryKey: Boolean
+    val requireActiveWarp: Boolean
 ) : IllegalStateException(
     challenge.errorMessage.ifBlank { "Proton 要求完成人机验证 (Code 9001)" }
 )
@@ -26,7 +27,7 @@ class ProtonRepository(private val store: PrefsStore) {
         pendingUid: String = "",
         pendingToken: String = "",
         preferredWarpConfig: WireGuardNativeConfig? = null,
-        preferredReusedPrimaryKey: Boolean = false
+        requireActiveWarp: Boolean = false
     ): Result<ProtonGuestResponse> =
         withContext(Dispatchers.IO) {
             runCatching {
@@ -38,7 +39,7 @@ class ProtonRepository(private val store: PrefsStore) {
                     pendingUid = pendingUid,
                     pendingToken = pendingToken,
                     preferredWarpConfig = preferredWarpConfig,
-                    preferredReusedPrimaryKey = preferredReusedPrimaryKey
+                    requireActiveWarp = requireActiveWarp
                 )
             }
         }
@@ -50,7 +51,7 @@ class ProtonRepository(private val store: PrefsStore) {
         pendingUid: String = "",
         pendingToken: String = "",
         preferredWarpConfig: WireGuardNativeConfig? = null,
-        preferredReusedPrimaryKey: Boolean = false
+        requireActiveWarp: Boolean = false
     ): Result<ProtonGuestResponse> =
         withContext(Dispatchers.IO) {
             runCatching {
@@ -62,7 +63,7 @@ class ProtonRepository(private val store: PrefsStore) {
                     pendingUid = pendingUid,
                     pendingToken = pendingToken,
                     preferredWarpConfig = preferredWarpConfig,
-                    preferredReusedPrimaryKey = preferredReusedPrimaryKey
+                    requireActiveWarp = requireActiveWarp
                 )
             }
         }
@@ -75,194 +76,66 @@ class ProtonRepository(private val store: PrefsStore) {
         pendingUid: String,
         pendingToken: String,
         preferredWarpConfig: WireGuardNativeConfig?,
-        preferredReusedPrimaryKey: Boolean
+        requireActiveWarp: Boolean
     ): ProtonGuestResponse {
+        // A refresh and a human-verification retry share the current WARP hop.
+        // Never give an active request the primary private key as a fallback.
         val snap = VpnRuntimeState.snapshot.value
-        val isWarpConnected = snap.state == ConnectionState.CONNECTED &&
-            snap.activeWarpEndpoint.isNotBlank()
-
-        val existingAccount = if (forceNewAccount) null else store.getProtonAccount()
-
-        // Fast path: when retrying right after Human Verification, reuse the exact WARP config that received the challenge
-        if (preferredWarpConfig != null) {
-            val req = ProtonGuestRequest(
-                useWarp = true,
-                preferActiveTunnel = isWarpConnected,
-                reusedPrimaryKey = preferredReusedPrimaryKey,
-                warpConfig = preferredWarpConfig,
-                account = existingAccount,
-                forceNewAccount = forceNewAccount,
-                forceRefreshCert = forceRefreshCert,
-                timeoutSec = 45,
-                humanVerificationToken = hvToken,
-                humanVerificationType = hvType,
-                pendingSessionUid = pendingUid,
-                pendingSessionToken = pendingToken
-            )
-            val resp = NativeVpnCore.registerOrRefreshProtonGuestParsed(req)
-            resp.humanVerification?.takeIf { it.token.isNotBlank() }?.let { ch ->
-                throw ProtonHumanVerificationException(
-                    challenge = ch,
-                    routeDesc = resp.routeDesc,
-                    warpConfigUsed = preferredWarpConfig,
-                    reusedPrimaryKey = preferredReusedPrimaryKey
-                )
-            }
-            if (resp.ok && resp.account != null) {
-                return persistAndReturn(resp)
-            }
-            val routeHint = resp.routeDesc.takeIf { it.isNotBlank() }?.let { " [$it]" }.orEmpty()
-            throw IllegalStateException("${resp.error.ifBlank { "Proton VPN 游客注册失败" }}$routeHint")
-        }
-
-        if (isWarpConnected) {
-            val activeEndpoint = snap.activeWarpEndpoint
-            val isChainMode = snap.mode == ProxyMode.CHAIN_WARP_VPNGATE ||
-                snap.mode == ProxyMode.CHAIN_WARP_PROTON
-
-            var reusedPrimary = false
-            val account: WarpAccount? = if (isChainMode) {
-                // Chain mode reuses live globalEngine.wgNet directly; config is only fallback.
-                store.getWarpHelperAccount() ?: store.getWarpAccount()
-            } else {
-                warpRepo.getOrRegisterHelperAccount().getOrElse {
-                    reusedPrimary = true
-                    store.getWarpAccount()
-                }
-            }
-
-            val wgCfg = account?.let { toNativeConfig(it, activeEndpoint) }
-            val req = ProtonGuestRequest(
-                useWarp = wgCfg != null,
-                preferActiveTunnel = true,
-                reusedPrimaryKey = reusedPrimary,
-                warpConfig = wgCfg,
-                account = existingAccount,
-                forceNewAccount = forceNewAccount,
-                forceRefreshCert = forceRefreshCert,
-                timeoutSec = 45,
-                humanVerificationToken = hvToken,
-                humanVerificationType = hvType,
-                pendingSessionUid = pendingUid,
-                pendingSessionToken = pendingToken
-            )
-
-            val resp = NativeVpnCore.registerOrRefreshProtonGuestParsed(req)
-            resp.humanVerification?.takeIf { it.token.isNotBlank() }?.let { ch ->
-                throw ProtonHumanVerificationException(
-                    challenge = ch,
-                    routeDesc = resp.routeDesc,
-                    warpConfigUsed = wgCfg,
-                    reusedPrimaryKey = reusedPrimary
-                )
-            }
-            if (resp.ok && resp.account != null) {
-                return persistAndReturn(resp)
-            }
-
-            // If helper key failed in WARP_DIRECT mode, retry once with primary key against active endpoint
-            if (!reusedPrimary && snap.mode == ProxyMode.WARP_DIRECT) {
-                val primary = store.getWarpAccount()
-                if (primary != null) {
-                    val primaryCfg = toNativeConfig(primary, activeEndpoint)
-                    val retryResp = NativeVpnCore.registerOrRefreshProtonGuestParsed(
-                        req.copy(
-                            reusedPrimaryKey = true,
-                            warpConfig = primaryCfg
-                        )
-                    )
-                    retryResp.humanVerification?.takeIf { it.token.isNotBlank() }?.let { ch ->
-                        throw ProtonHumanVerificationException(
-                            challenge = ch,
-                            routeDesc = retryResp.routeDesc,
-                            warpConfigUsed = primaryCfg,
-                            reusedPrimaryKey = true
-                        )
-                    }
-                    if (retryResp.ok && retryResp.account != null) {
-                        return persistAndReturn(retryResp)
-                    }
-                    val routeHint = retryResp.routeDesc.takeIf { it.isNotBlank() }?.let { " [$it]" }.orEmpty()
-                    throw IllegalStateException("${retryResp.error.ifBlank { "Proton VPN 游客注册失败" }}$routeHint")
-                }
-            }
-
-            val routeHint = resp.routeDesc.takeIf { it.isNotBlank() }?.let { " [$it]" }.orEmpty()
-            throw IllegalStateException("${resp.error.ifBlank { "Proton VPN 游客注册失败" }}$routeHint")
-        }
-
-        // Reuse the ongoing refresh instead of competing for the global native scanner.
-        if (WarpScanCoordinator.state.value.isScanning) {
-            WarpScanCoordinator.state.awaitFreshWarpNode()
-        }
-        val account = store.getWarpAccount() ?: warpRepo.registerAccount().getOrNull()
-        var lastError = ""
-
-        if (account != null) {
-            val candidates = collectCandidateWarpEndpoints()
-            for (endpointAddr in candidates) {
-                val wgCfg = toNativeConfig(account, endpointAddr)
-                val req = ProtonGuestRequest(
-                    useWarp = true,
-                    preferActiveTunnel = false,
-                    reusedPrimaryKey = false,
-                    warpConfig = wgCfg,
-                    account = existingAccount,
-                    forceNewAccount = forceNewAccount,
-                    forceRefreshCert = forceRefreshCert,
-                    timeoutSec = 35,
-                    humanVerificationToken = hvToken,
-                    humanVerificationType = hvType,
-                    pendingSessionUid = pendingUid,
-                    pendingSessionToken = pendingToken
-                )
-                val resp = NativeVpnCore.registerOrRefreshProtonGuestParsed(req)
-                resp.humanVerification?.takeIf { it.token.isNotBlank() }?.let { ch ->
-                    throw ProtonHumanVerificationException(
-                        challenge = ch,
-                        routeDesc = resp.routeDesc,
-                        warpConfigUsed = wgCfg,
-                        reusedPrimaryKey = false
-                    )
-                }
-                if (resp.ok && resp.account != null) {
-                    return persistAndReturn(resp)
-                }
-                val routeHint = resp.routeDesc.takeIf { it.isNotBlank() }?.let { " [$it]" }.orEmpty()
-                lastError = "${resp.error.ifBlank { "Proton VPN 游客注册失败" }}$routeHint"
-            }
-            throw IllegalStateException(lastError.ifBlank { "通过 WARP 注册 Proton 游客账号失败" })
-        }
-
-        // No WARP account available at all: last-resort direct attempt
-        val directReq = ProtonGuestRequest(
-            useWarp = false,
-            preferActiveTunnel = false,
-            reusedPrimaryKey = false,
-            warpConfig = null,
-            account = existingAccount,
+        val active = requireActiveWarp || snap.hasActiveWarp
+        check(active || snap.allowsTemporaryWarp) { "VPN 连接切换中" }
+        val request = ProtonGuestRequest(
+            useWarp = true,
+            preferActiveTunnel = active,
+            account = if (forceNewAccount) null else store.getProtonAccount(),
             forceNewAccount = forceNewAccount,
             forceRefreshCert = forceRefreshCert,
-            timeoutSec = 30,
             humanVerificationToken = hvToken,
             humanVerificationType = hvType,
             pendingSessionUid = pendingUid,
             pendingSessionToken = pendingToken
         )
-        val resp = NativeVpnCore.registerOrRefreshProtonGuestParsed(directReq)
-        resp.humanVerification?.takeIf { it.token.isNotBlank() }?.let { ch ->
-            throw ProtonHumanVerificationException(
-                challenge = ch,
-                routeDesc = resp.routeDesc,
-                warpConfigUsed = null,
-                reusedPrimaryKey = false
+
+        val configs: List<WireGuardNativeConfig?> = when {
+            active -> listOf(null)
+            preferredWarpConfig != null -> listOf(preferredWarpConfig)
+            else -> {
+                if (WarpScanCoordinator.state.value.isScanning) {
+                    WarpScanCoordinator.state.awaitFreshWarpNode()
+                }
+                val account = store.getWarpAccount() ?: warpRepo.registerAccount().getOrNull()
+                if (account == null) listOf(null) // Offline, no usable WARP account.
+                else collectCandidateWarpEndpoints().map { toNativeConfig(account, it) }
+            }
+        }
+        var lastError = ""
+        for (config in configs) {
+            currentCoroutineContext().ensureActive()
+            check(active || VpnRuntimeState.snapshot.value.allowsTemporaryWarp) { "VPN 连接已变更" }
+            val req = request.copy(
+                useWarp = active || config != null,
+                warpConfig = config,
+                timeoutSec = when {
+                    active || preferredWarpConfig != null -> 45
+                    config != null -> 35
+                    else -> 30
+                }
             )
-        }
-        if (!resp.ok || resp.account == null) {
+            val resp = NativeVpnCore.registerOrRefreshProtonGuestParsed(req)
+            currentCoroutineContext().ensureActive()
+            check(active || VpnRuntimeState.snapshot.value.allowsTemporaryWarp) { "VPN 连接已变更" }
+            resp.humanVerification?.takeIf { it.token.isNotBlank() }?.let { ch ->
+                throw ProtonHumanVerificationException(
+                    challenge = ch,
+                    routeDesc = resp.routeDesc,
+                    warpConfigUsed = config,
+                    requireActiveWarp = active
+                )
+            }
+            if (resp.ok && resp.account != null) return persistAndReturn(resp)
             val routeHint = resp.routeDesc.takeIf { it.isNotBlank() }?.let { " [$it]" }.orEmpty()
-            throw IllegalStateException("${resp.error.ifBlank { "Proton VPN 游客注册失败（请先确保 WARP 账号可用）" }}$routeHint")
+            lastError = "${resp.error.ifBlank { "Proton VPN 游客注册失败" }}$routeHint"
         }
-        return persistAndReturn(resp)
+        throw IllegalStateException(lastError.ifBlank { "通过 WARP 注册 Proton 游客账号失败" })
     }
 
     private fun persistAndReturn(resp: ProtonGuestResponse): ProtonGuestResponse {

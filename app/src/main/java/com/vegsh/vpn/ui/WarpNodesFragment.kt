@@ -20,8 +20,12 @@ import com.vegsh.vpn.vpn.VpnRuntimeState
 import com.vegsh.vpn.data.WarpRepository
 import com.vegsh.vpn.data.WarpScanCoordinator
 import com.vegsh.vpn.data.WarpScanUiState
+import com.vegsh.vpn.data.allowsWarpRefresh
 import com.vegsh.vpn.databinding.FragmentWarpNodesBinding
 import com.vegsh.vpn.databinding.ItemWarpNodeBinding
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 class WarpNodesFragment : Fragment() {
@@ -83,7 +87,7 @@ class WarpNodesFragment : Fragment() {
             val runtime = VpnRuntimeState.snapshot.value
             val alreadyDirect = runtime.state == ConnectionState.CONNECTED &&
                 runtime.mode == ProxyMode.WARP_DIRECT && runtime.activeWarpEndpoint == node.address
-            WarpScanCoordinator.stopScan(store, warpRepo, adapter.currentItems(), forConnection = true)
+            WarpScanCoordinator.stopScan(store, adapter.currentItems(), forConnection = true)
             store.selectDirectWarp(node)
             binding.swAutoLowest.isChecked = false
             adapter.refreshSelection(false, node)
@@ -101,8 +105,11 @@ class WarpNodesFragment : Fragment() {
 
         viewLifecycleOwner.lifecycleScope.launch {
             viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
-                WarpScanCoordinator.state.collect { uiState ->
-                    renderState(uiState)
+                combine(
+                    WarpScanCoordinator.state,
+                    VpnRuntimeState.snapshot.map { it.state }.distinctUntilChanged()
+                ) { scan, connection -> scan to connection }.collect { (scan, connection) ->
+                    renderState(scan, connection)
                 }
             }
         }
@@ -116,13 +123,16 @@ class WarpNodesFragment : Fragment() {
             WarpScanCoordinator.startScan(store, warpRepo, fullScan = true, scope = selectedScope)
         }
         binding.btnStopScan.setOnClickListener {
-            WarpScanCoordinator.stopScan(store, warpRepo, adapter.currentItems())
+            WarpScanCoordinator.stopScan(store, adapter.currentItems())
         }
     }
 
-    private fun renderState(uiState: WarpScanUiState) {
+    private fun renderState(
+        uiState: WarpScanUiState,
+        connection: ConnectionState = VpnRuntimeState.snapshot.value.state
+    ) {
         if (_binding == null) return
-        setScanningUi(uiState.isScanning)
+        setScanningUi(uiState.isScanning, connection.allowsWarpRefresh(automatic = false))
         if (uiState.isScanning) {
             binding.progressScan.max = uiState.total.coerceAtLeast(1)
             binding.progressScan.progress = uiState.scanned.coerceIn(0, uiState.total.coerceAtLeast(1))
@@ -131,8 +141,9 @@ class WarpNodesFragment : Fragment() {
         binding.tvScanSummary.text = uiState.summaryText
 
         val nodes = uiState.nodes
-        binding.swAutoLowest.isChecked = store.isAutoLowestWarp()
-        adapter.submitList(nodes, store.isAutoLowestWarp(), store.getManualWarpNode())
+        val auto = store.isAutoLowestWarp()
+        binding.swAutoLowest.isChecked = auto
+        adapter.submitList(nodes, auto, if (auto) null else store.getManualWarpNode())
 
         if (!hasRestoredScroll && nodes.isNotEmpty()) {
             hasRestoredScroll = true
@@ -144,10 +155,10 @@ class WarpNodesFragment : Fragment() {
         }
     }
 
-    private fun setScanningUi(scanning: Boolean) {
+    private fun setScanningUi(scanning: Boolean, canStart: Boolean) {
         if (_binding == null) return
-        binding.btnQuickScan.isEnabled = !scanning
-        binding.btnFullScan.isEnabled = !scanning
+        binding.btnQuickScan.isEnabled = !scanning && canStart
+        binding.btnFullScan.isEnabled = !scanning && canStart
         binding.chipScopeAll.isEnabled = !scanning
         binding.chipScope8x.isEnabled = !scanning
         binding.chipScopeIpv6.isEnabled = !scanning
@@ -189,12 +200,10 @@ class WarpNodesFragment : Fragment() {
         fun currentItems(): List<WarpEndpoint> = items.toList()
 
         fun submitList(list: List<WarpEndpoint>, auto: Boolean, manual: WarpEndpoint?) {
-            // Preserve the exact order passed in (only deduplicate by IP)
-            val clean = list.distinctBy { it.ip }
-            if (clean == items && autoLowest == auto && manualSelected == manual) {
-                return
-            }
-            items = clean
+            // The coordinator supplies unique, immutable snapshots. Progress
+            // without node changes reuses the exact same list instance.
+            if (list == items && autoLowest == auto && manualSelected == manual) return
+            items = list
             autoLowest = auto
             manualSelected = manual
             lowestIp = items.minByOrNull { it.rttMs }?.ip
@@ -256,7 +265,7 @@ class WarpNodesFragment : Fragment() {
             )
             holder.binding.cardWarpNode.strokeWidth = if (isSelected) 3 else 1
             val parts = buildList {
-                if (item.googleRttMs > 0) add("Google ${item.googleRttMs} ms")
+                if (item.googleRttMs > 0) add("连通性 ${item.googleRttMs} ms")
                 when {
                     isSelected && autoLowest -> add("自动首选")
                     isSelected -> add("已选中")

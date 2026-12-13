@@ -125,6 +125,16 @@ class HomeFragment : Fragment() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        VpnRuntimeState.setHomeVisible(true)
+    }
+
+    override fun onStop() {
+        VpnRuntimeState.setHomeVisible(false)
+        super.onStop()
+    }
+
     override fun onResume() {
         super.onResume()
         syncModeRadioChecked(store.getProxyMode())
@@ -273,7 +283,7 @@ class HomeFragment : Fragment() {
         pendingUid: String = "",
         pendingToken: String = "",
         preferredWarpConfig: WireGuardNativeConfig? = null,
-        preferredReusedPrimaryKey: Boolean = false,
+        requireActiveWarp: Boolean = false,
         hvAttempt: Int = 0
     ) {
         if (isBusyProton && hvAttempt == 0) return
@@ -292,7 +302,7 @@ class HomeFragment : Fragment() {
                 pendingUid = pendingUid,
                 pendingToken = pendingToken,
                 preferredWarpConfig = preferredWarpConfig,
-                preferredReusedPrimaryKey = preferredReusedPrimaryKey
+                requireActiveWarp = requireActiveWarp
             )
             if (_binding == null) return@launch
 
@@ -323,7 +333,7 @@ class HomeFragment : Fragment() {
                                 pendingUid = err.challenge.pendingUid,
                                 pendingToken = err.challenge.pendingToken,
                                 preferredWarpConfig = err.warpConfigUsed,
-                                preferredReusedPrimaryKey = err.reusedPrimaryKey,
+                                requireActiveWarp = err.requireActiveWarp,
                                 hvAttempt = hvAttempt + 1
                             )
                         },
@@ -369,7 +379,7 @@ class HomeFragment : Fragment() {
         val dialog = ProtonVerifyDialogFragment.newInstance(
             challenge = ex.challenge,
             warpConfig = ex.warpConfigUsed,
-            reusedPrimaryKey = ex.reusedPrimaryKey
+            requireActiveWarp = ex.requireActiveWarp
         )
         dialog.onVerified = onVerified
         dialog.onCancelled = onCancelled

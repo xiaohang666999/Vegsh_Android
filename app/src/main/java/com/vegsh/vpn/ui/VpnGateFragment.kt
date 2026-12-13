@@ -423,7 +423,6 @@ class VpnGateFragment : Fragment() {
 
         binding.btnToggleProton.setOnClickListener {
             if (!isProtonExpanded && allProtonNodes.isEmpty() && !isLoadingProton) {
-                Toast.makeText(requireContext(), "暂无缓存节点，正在刷新 Proton 免费节点…", Toast.LENGTH_SHORT).show()
                 refreshProtonFromNetwork()
             } else {
                 setProtonExpanded(!isProtonExpanded)
@@ -480,7 +479,7 @@ class VpnGateFragment : Fragment() {
         pendingUid: String = "",
         pendingToken: String = "",
         preferredWarpConfig: WireGuardNativeConfig? = null,
-        preferredReusedPrimaryKey: Boolean = false,
+        requireActiveWarp: Boolean = false,
         hvAttempt: Int = 0
     ) {
         if (isLoadingProton && hvAttempt == 0) return
@@ -507,7 +506,7 @@ class VpnGateFragment : Fragment() {
                     pendingUid = pendingUid,
                     pendingToken = pendingToken,
                     preferredWarpConfig = preferredWarpConfig,
-                    preferredReusedPrimaryKey = preferredReusedPrimaryKey
+                    requireActiveWarp = requireActiveWarp
                 )
             } else {
                 protonRepo.registerGuestAccount(
@@ -517,7 +516,7 @@ class VpnGateFragment : Fragment() {
                     pendingUid = pendingUid,
                     pendingToken = pendingToken,
                     preferredWarpConfig = preferredWarpConfig,
-                    preferredReusedPrimaryKey = preferredReusedPrimaryKey
+                    requireActiveWarp = requireActiveWarp
                 )
             }
 
@@ -559,7 +558,7 @@ class VpnGateFragment : Fragment() {
                                 pendingUid = err.challenge.pendingUid,
                                 pendingToken = err.challenge.pendingToken,
                                 preferredWarpConfig = err.warpConfigUsed,
-                                preferredReusedPrimaryKey = err.reusedPrimaryKey,
+                                requireActiveWarp = err.requireActiveWarp,
                                 hvAttempt = hvAttempt + 1
                             )
                         },
@@ -603,7 +602,7 @@ class VpnGateFragment : Fragment() {
         val dialog = ProtonVerifyDialogFragment.newInstance(
             challenge = ex.challenge,
             warpConfig = ex.warpConfigUsed,
-            reusedPrimaryKey = ex.reusedPrimaryKey
+            requireActiveWarp = ex.requireActiveWarp
         )
         dialog.onVerified = onVerified
         dialog.onCancelled = onCancelled

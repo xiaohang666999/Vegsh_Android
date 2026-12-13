@@ -18,7 +18,6 @@ import com.vegsh.vpn.data.VpnGateFetchRequest
 import com.vegsh.vpn.data.VpnGateFetchResponse
 import com.vegsh.vpn.data.VpnGateTestProgress
 import com.vegsh.vpn.data.VpnGateTestRequest
-import com.vegsh.vpn.data.WarpEndpoint
 import com.vegsh.vpn.data.WarpGoogleProbeRequest
 import com.vegsh.vpn.data.WarpGoogleProbeResponse
 import com.vegsh.vpn.data.WarpScanProgress
@@ -45,14 +44,14 @@ object NativeVpnCore {
 
     external fun generateKeyPair(): String
     external fun scanWarpEndpoints(requestJson: String): String
-    external fun getScanProgress(): String
-    external fun cancelWarpScan()
+    private external fun getScanProgress(since: Long): String
+    external fun cancelWarpScan(scanId: Long)
     external fun startWireGuard(tunFd: Int, wgConfigJson: String): String
     external fun prepareChainWarpVpnGate(wgConfigJson: String, ovpnConfig: String): String
     external fun prepareDirectVpnGate(ovpnConfig: String): String
     external fun attachTunToOpenVPN(tunFd: Int): String
     external fun stopVpn(): String
-    external fun getStats(): String
+    private external fun getStats(includeTraffic: Boolean): String
     external fun fetchVpnGateNodes(requestJson: String): String
     external fun prepareChainWarpVpnGateAuto(requestJson: String): String
     external fun testVpnGate204(requestJson: String): String
@@ -69,7 +68,8 @@ object NativeVpnCore {
     external fun startMasque(tunFd: Int, cfgJson: String): String
     external fun startLanProxy(port: Int): String
     external fun stopLanProxy()
-    external fun pingActiveGoogle204(timeoutMs: Int): String
+    private external fun pingActiveConnectivity(url: String, timeoutMs: Int): String
+    external fun cancelActivePing()
 
     data class KeyPairResult(
         val privateKey: String = "",
@@ -86,17 +86,15 @@ object NativeVpnCore {
         return parseScanProgress(raw)
     }
 
-    fun getScanProgressParsed(): WarpScanProgress {
-        return parseScanProgress(getScanProgress())
-    }
+    // Without a cursor the caller always receives the complete list. The scan
+    // poller alone uses incremental updates; the blocking call remains complete.
+    fun getScanProgressParsed(since: Long = -1L): WarpScanProgress =
+        parseScanProgress(getScanProgress(since))
 
     private fun parseScanProgress(raw: String): WarpScanProgress {
         return try {
-            val parsed = gson.fromJson(raw, WarpScanProgress::class.java)
-            val dedup = (parsed.nodes ?: emptyList())
-                .distinctBy { it.ip }
-                .sortedWith(compareBy<WarpEndpoint> { it.rttMs }.thenBy { it.ip })
-            parsed.copy(nodes = dedup, found = dedup.size.toLong())
+            // The core already returns unique rows ordered by latency and IP.
+            gson.fromJson(raw, WarpScanProgress::class.java) ?: WarpScanProgress()
         } catch (_: Throwable) {
             WarpScanProgress()
         }
@@ -129,9 +127,9 @@ object NativeVpnCore {
         else Result.failure(IllegalStateException(res.removePrefix("ERROR:")))
     }
 
-    fun getStatsParsed(): EngineStats {
+    fun getStatsParsed(includeTraffic: Boolean = true): EngineStats {
         return try {
-            gson.fromJson(getStats(), EngineStats::class.java) ?: EngineStats()
+            gson.fromJson(getStats(includeTraffic), EngineStats::class.java) ?: EngineStats()
         } catch (_: Throwable) {
             EngineStats()
         }
@@ -251,7 +249,7 @@ object NativeVpnCore {
             gson.fromJson(raw, WarpGoogleProbeResponse::class.java)
                 ?: WarpGoogleProbeResponse(ok = false, rttMs = -1L, error = "内核返回空响应")
         } catch (t: Throwable) {
-            WarpGoogleProbeResponse(ok = false, rttMs = -1L, error = t.message ?: "Google 连通性检测异常")
+            WarpGoogleProbeResponse(ok = false, rttMs = -1L, error = t.message ?: "连通性检测异常")
         }
     }
 
@@ -277,7 +275,7 @@ object NativeVpnCore {
             gson.fromJson(raw, MasqueProbeResponse::class.java)
                 ?: MasqueProbeResponse(ok = false, rttMs = -1L, error = "内核返回空响应")
         } catch (t: Throwable) {
-            MasqueProbeResponse(ok = false, rttMs = -1L, error = t.message ?: "MASQUE Google 连通性检测异常")
+            MasqueProbeResponse(ok = false, rttMs = -1L, error = t.message ?: "MASQUE 连通性检测异常")
         }
     }
 
@@ -314,12 +312,12 @@ object NativeVpnCore {
         runCatching { stopLanProxy() }
     }
 
-    fun pingActiveGoogle204Parsed(timeoutMs: Int = 4500): ActivePingResponse {
+    fun pingActiveConnectivityParsed(url: String, timeoutMs: Int = 4500): ActivePingResponse {
         if (!loaded) {
             return ActivePingResponse(ok = false, rttMs = -1L, error = "内置 VPN 内核未加载")
         }
         return try {
-            val raw = pingActiveGoogle204(timeoutMs)
+            val raw = pingActiveConnectivity(url, timeoutMs)
             gson.fromJson(raw, ActivePingResponse::class.java)
                 ?: ActivePingResponse(ok = false, rttMs = -1L, error = "内核返回空响应")
         } catch (t: Throwable) {
