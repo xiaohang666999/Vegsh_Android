@@ -20,7 +20,7 @@ import com.vegsh.vpn.data.ProxyMode
 import com.vegsh.vpn.data.VpnGateNode
 import com.vegsh.vpn.data.VpnGateRepository
 import com.vegsh.vpn.data.VpnGateTestProgress
-import com.vegsh.vpn.data.WireGuardNativeConfig
+import com.vegsh.vpn.data.WarpRouteHint
 import com.vegsh.vpn.data.protonCandidates
 import com.vegsh.vpn.data.sortVpnGateNodes
 import com.vegsh.vpn.databinding.FragmentVpngateBinding
@@ -268,7 +268,7 @@ class VpnGateFragment : Fragment() {
                 concurrency = 20
             ) { prog ->
                 uiScope.launch(Dispatchers.Main) update@{
-                    if (_binding == null) return@update
+                    if (_binding == null || !isTesting204) return@update
                     applyTestProgress(prog)
                 }
             }
@@ -291,7 +291,12 @@ class VpnGateFragment : Fragment() {
     }
 
     private fun stop204Test() {
+        isTesting204 = false
+        testJob?.cancel()
         repo.cancel204Test()
+        binding.btnRefreshVpnGate.isEnabled = true
+        binding.btnTest204.text = "延迟测试"
+        binding.progressVpnGate.visibility = View.GONE
         binding.tvVpnGateStatus.text = "已停止测试"
     }
 
@@ -478,7 +483,7 @@ class VpnGateFragment : Fragment() {
         hvType: String = "",
         pendingUid: String = "",
         pendingToken: String = "",
-        preferredWarpConfig: WireGuardNativeConfig? = null,
+        preferredRoute: WarpRouteHint? = null,
         requireActiveWarp: Boolean = false,
         hvAttempt: Int = 0
     ) {
@@ -505,7 +510,7 @@ class VpnGateFragment : Fragment() {
                     hvType = hvType,
                     pendingUid = pendingUid,
                     pendingToken = pendingToken,
-                    preferredWarpConfig = preferredWarpConfig,
+                    preferredRoute = preferredRoute,
                     requireActiveWarp = requireActiveWarp
                 )
             } else {
@@ -515,7 +520,7 @@ class VpnGateFragment : Fragment() {
                     hvType = hvType,
                     pendingUid = pendingUid,
                     pendingToken = pendingToken,
-                    preferredWarpConfig = preferredWarpConfig,
+                    preferredRoute = preferredRoute,
                     requireActiveWarp = requireActiveWarp
                 )
             }
@@ -557,7 +562,7 @@ class VpnGateFragment : Fragment() {
                                 hvType = solvedType,
                                 pendingUid = err.challenge.pendingUid,
                                 pendingToken = err.challenge.pendingToken,
-                                preferredWarpConfig = err.warpConfigUsed,
+                                preferredRoute = err.routeHint,
                                 requireActiveWarp = err.requireActiveWarp,
                                 hvAttempt = hvAttempt + 1
                             )
@@ -601,7 +606,7 @@ class VpnGateFragment : Fragment() {
 
         val dialog = ProtonVerifyDialogFragment.newInstance(
             challenge = ex.challenge,
-            warpConfig = ex.warpConfigUsed,
+            routeHint = ex.routeHint,
             requireActiveWarp = ex.requireActiveWarp
         )
         dialog.onVerified = onVerified

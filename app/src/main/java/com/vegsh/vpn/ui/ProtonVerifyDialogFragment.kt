@@ -33,14 +33,21 @@ import com.google.gson.Gson
 import com.google.gson.JsonParser
 import com.vegsh.vpn.R
 import com.vegsh.vpn.core.NativeVpnCore
+import com.vegsh.vpn.data.PrefsStore
 import com.vegsh.vpn.data.ProtonHumanVerificationChallenge
+import com.vegsh.vpn.data.WarpRepository
+import com.vegsh.vpn.data.WarpRouteHint
+import com.vegsh.vpn.data.WarpTransportProtocol
 import com.vegsh.vpn.data.WarpWebProxyRequest
-import com.vegsh.vpn.data.WireGuardNativeConfig
+import com.vegsh.vpn.data.forRequest
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.net.URLEncoder
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 class ProtonVerifyDialogFragment : DialogFragment() {
 
@@ -52,9 +59,11 @@ class ProtonVerifyDialogFragment : DialogFragment() {
 
     private val completed = AtomicBoolean(false)
     private var proxyOverrideApplied = false
-    private var proxyStarted = false
+    private var proxyReady = false
+    private var proxyId = 0L
+    private var proxyJob: Job? = null
     private var verifyUrl: String = ""
-    private var warpConfig: WireGuardNativeConfig? = null
+    private var routeHint: WarpRouteHint? = null
     private var requireActiveWarp: Boolean = false
 
     var onVerified: ((solvedToken: String, solvedType: String) -> Unit)? = null
@@ -67,10 +76,10 @@ class ProtonVerifyDialogFragment : DialogFragment() {
         val methods = args.getString(ARG_METHODS).orEmpty().ifBlank { "captcha" }
         val rawWebUrl = args.getString(ARG_WEB_URL).orEmpty()
         requireActiveWarp = args.getBoolean(ARG_ACTIVE_WARP, false)
-        val wgJson = args.getString(ARG_WARP_CFG_JSON).orEmpty()
-        if (wgJson.isNotBlank()) {
-            warpConfig = runCatching {
-                Gson().fromJson(wgJson, WireGuardNativeConfig::class.java)
+        val hintJson = args.getString(ARG_ROUTE_HINT).orEmpty()
+        if (hintJson.isNotBlank()) {
+            routeHint = runCatching {
+                Gson().fromJson(hintJson, WarpRouteHint::class.java)
             }.getOrNull()
         }
         verifyUrl = buildEmbedVerifyUrl(rawWebUrl, token, methods)
@@ -192,60 +201,77 @@ class ProtonVerifyDialogFragment : DialogFragment() {
     private fun startProxyAndLoad(forceRestartProxy: Boolean) {
         layoutError?.visibility = View.GONE
         progressBar?.visibility = View.VISIBLE
-
-        val cfg = warpConfig
-        if (!forceRestartProxy && proxyOverrideApplied) {
+        if (!forceRestartProxy && proxyReady && proxyId != 0L) {
             tvSubtitle?.text = "正在刷新官方人机验证页面…"
             webView?.loadUrl(verifyUrl)
             return
         }
-
-        if (cfg == null && !requireActiveWarp) {
-            tvSubtitle?.text = "正在加载 Proton 官方人机验证页面（直连）…"
-            webView?.loadUrl(verifyUrl)
-            return
-        }
-
-        tvSubtitle?.text = "正在连接 WARP…"
-        viewLifecycleOwner.lifecycleScope.launch {
-            val proxyResp = withContext(Dispatchers.IO) {
-                NativeVpnCore.startWarpWebProxyParsed(
-                    WarpWebProxyRequest(
-                        preferActiveTunnel = requireActiveWarp,
-                        warpConfig = cfg
-                    )
-                )
-            }
-            if (!isAdded || view == null) return@launch
-
-            if (proxyResp.ok && proxyResp.port > 0) {
-                proxyStarted = true
-                val route = proxyResp.routeDesc.ifBlank { "WARP" }
-                if (WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
-                    val proxyConfig = ProxyConfig.Builder()
-                        .addProxyRule("http://127.0.0.1:${proxyResp.port}")
-                        .build()
-                    val executor = ContextCompat.getMainExecutor(requireContext())
-                    try {
-                        ProxyController.getInstance().setProxyOverride(proxyConfig, executor) {
-                            if (!isAdded || view == null) return@setProxyOverride
-                            proxyOverrideApplied = true
-                            tvSubtitle?.text = "验证通道：$route"
-                            webView?.loadUrl(verifyUrl)
-                        }
-                    } catch (t: Throwable) {
-                        tvSubtitle?.text = "代理设置降级为直连（${t.message}），正在加载验证页…"
-                        webView?.loadUrl(verifyUrl)
-                    }
-                } else {
-                    tvSubtitle?.text = "当前系统 WebView 不支持内置代理，尝试直连加载验证页…"
-                    webView?.loadUrl(verifyUrl)
-                }
+        val store = PrefsStore(requireContext())
+        val hint = routeHint
+        if (hint == null && !requireActiveWarp) {
+            if (store.getWarpProtocol() == WarpTransportProtocol.MASQUE || requireArguments().containsKey(ARG_ROUTE_HINT)) {
+                showErrorState("缺少验证通道，请重新注册 Proton")
             } else {
-                tvSubtitle?.text = "WARP 代理启动失败（${proxyResp.error}），尝试直连加载验证页…"
+                tvSubtitle?.text = "正在加载 Proton 官方人机验证页面（直连）…"
                 webView?.loadUrl(verifyUrl)
             }
+            return
         }
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
+            showErrorState("当前系统 WebView 不支持 WARP 验证代理，请更新系统 WebView 后重试")
+            return
+        }
+        webView?.stopLoading()
+        stopProxy()
+        val id = proxyIds.incrementAndGet()
+        proxyId = id
+        tvSubtitle?.text = "正在连接 WARP 验证通道…"
+        proxyJob = viewLifecycleOwner.lifecycleScope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    val req = WarpWebProxyRequest(id = id, preferActiveTunnel = requireActiveWarp)
+                    when {
+                        requireActiveWarp -> NativeVpnCore.startWarpWebProxyParsed(req)
+                        hint?.isMasque == true -> WarpRepository(store).withTemporaryMasque(hint) { config ->
+                            NativeVpnCore.startWarpWebProxyParsed(req.copy(masqueConfig = config))
+                        }
+                        else -> {
+                            check(store.getWarpProtocol() != WarpTransportProtocol.MASQUE) { "WARP 协议已变更" }
+                            val account = checkNotNull(store.getWarpAccount()) { "WARP 账号不可用" }
+                            val config = account.forRequest(checkNotNull(hint).endpoint)
+                            NativeVpnCore.startWarpWebProxyParsed(req.copy(warpConfig = config))
+                        }
+                    }
+                }
+                if (proxyId != id || !isAdded || view == null) return@launch
+                check(result.ok && result.port > 0) { result.error.ifBlank { "WARP 验证代理启动失败" } }
+                val proxy = ProxyConfig.Builder().addProxyRule("http://127.0.0.1:${result.port}").build()
+                val executor = ContextCompat.getMainExecutor(requireContext())
+                proxyOverrideApplied = true
+                ProxyController.getInstance().setProxyOverride(proxy, executor) {
+                    if (proxyId != id || !isAdded || view == null) return@setProxyOverride
+                    proxyReady = true
+                    tvSubtitle?.text = "验证通道：${result.routeDesc.ifBlank { "WARP" }}"
+                    webView?.loadUrl(verifyUrl)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (proxyId == id && isAdded) {
+                    stopProxy()
+                    showErrorState("WARP 验证通道不可用：${e.message}")
+                }
+            }
+        }
+    }
+
+    private fun stopProxy() {
+        proxyReady = false
+        proxyJob?.cancel()
+        proxyJob = null
+        val id = proxyId
+        proxyId = 0L
+        if (id != 0L) Thread { NativeVpnCore.stopWarpWebProxySafe(id) }.start()
     }
 
     private fun showErrorState(msg: String) {
@@ -278,13 +304,13 @@ class ProtonVerifyDialogFragment : DialogFragment() {
                         tvSubtitle?.text = "验证通过 · 注册中…"
                         val cb = onVerified
                         val hostAct = activity
-                        val needStopProxy = proxyStarted
-                        proxyStarted = false
+                        val id = proxyId
+                        proxyId = 0L
                         cleanupWebViewAndOverrideOnly()
                         dismissAllowingStateLoss()
-                        if (needStopProxy) {
+                        if (id != 0L) {
                             Thread {
-                                NativeVpnCore.stopWarpWebProxySafe()
+                                NativeVpnCore.stopWarpWebProxySafe(id)
                                 if (hostAct != null && !hostAct.isFinishing) {
                                     hostAct.runOnUiThread { cb?.invoke(solvedToken, solvedType) }
                                 } else {
@@ -345,10 +371,7 @@ class ProtonVerifyDialogFragment : DialogFragment() {
     private fun cleanupResources() {
         cleanupWebViewAndOverrideOnly()
 
-        if (proxyStarted) {
-            proxyStarted = false
-            Thread { NativeVpnCore.stopWarpWebProxySafe() }.start()
-        }
+        stopProxy()
     }
 
     override fun onDestroyView() {
@@ -368,11 +391,12 @@ class ProtonVerifyDialogFragment : DialogFragment() {
     }
 
     companion object {
+        private val proxyIds = AtomicLong()
         const val TAG = "ProtonVerifyDialog"
         private const val ARG_TOKEN = "arg_token"
         private const val ARG_METHODS = "arg_methods"
         private const val ARG_WEB_URL = "arg_web_url"
-        private const val ARG_WARP_CFG_JSON = "arg_warp_cfg_json"
+        private const val ARG_ROUTE_HINT = "arg_warp_route"
         private const val ARG_ACTIVE_WARP = "arg_active_warp"
 
         private const val INJECTED_MESSAGE_BRIDGE_JS = """
@@ -400,7 +424,7 @@ class ProtonVerifyDialogFragment : DialogFragment() {
 
         fun newInstance(
             challenge: ProtonHumanVerificationChallenge,
-            warpConfig: WireGuardNativeConfig?,
+            routeHint: WarpRouteHint?,
             requireActiveWarp: Boolean
         ): ProtonVerifyDialogFragment {
             val f = ProtonVerifyDialogFragment()
@@ -411,8 +435,8 @@ class ProtonVerifyDialogFragment : DialogFragment() {
                     challenge.methods.filter { it.isNotBlank() }.joinToString(",").ifBlank { "captcha" }
                 )
                 putString(ARG_WEB_URL, challenge.webUrl)
-                if (warpConfig != null) {
-                    putString(ARG_WARP_CFG_JSON, Gson().toJson(warpConfig))
+                if (routeHint != null) {
+                    putString(ARG_ROUTE_HINT, Gson().toJson(routeHint))
                 }
                 putBoolean(ARG_ACTIVE_WARP, requireActiveWarp)
             }

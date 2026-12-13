@@ -12,17 +12,21 @@ import androidx.lifecycle.repeatOnLifecycle
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.vegsh.vpn.R
+import com.vegsh.vpn.data.MASQUE_H2
+import com.vegsh.vpn.data.MASQUE_H3
 import com.vegsh.vpn.data.PrefsStore
 import com.vegsh.vpn.data.ProxyMode
 import com.vegsh.vpn.data.WarpEndpoint
-import com.vegsh.vpn.vpn.ConnectionState
-import com.vegsh.vpn.vpn.VpnRuntimeState
 import com.vegsh.vpn.data.WarpRepository
 import com.vegsh.vpn.data.WarpScanCoordinator
 import com.vegsh.vpn.data.WarpScanUiState
+import com.vegsh.vpn.data.WarpTransportProtocol
+import com.vegsh.vpn.data.accepts
 import com.vegsh.vpn.data.allowsWarpRefresh
 import com.vegsh.vpn.databinding.FragmentWarpNodesBinding
 import com.vegsh.vpn.databinding.ItemWarpNodeBinding
+import com.vegsh.vpn.vpn.ConnectionState
+import com.vegsh.vpn.vpn.VpnRuntimeState
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
@@ -64,6 +68,31 @@ class WarpNodesFragment : Fragment() {
             adapter.refreshSelection(checked, store.getManualWarpNode())
         }
 
+        val masque = store.getWarpProtocol() == WarpTransportProtocol.MASQUE
+        if (masque) {
+            binding.chipScopeAll.text = "IPv4"
+            binding.chipScope8x.visibility = View.GONE
+            binding.chipScopeIpv6.text = "IPv6"
+            binding.chipScopeDual.text = "双栈"
+            binding.chipGroupMasque.visibility = View.VISIBLE
+            val initial = when (store.masqueFilter().transport) {
+                MASQUE_H3 -> R.id.chipMasqueH3
+                MASQUE_H2 -> R.id.chipMasqueH2
+                else -> R.id.chipMasqueAuto
+            }
+            binding.chipGroupMasque.check(initial)
+            binding.chipGroupMasque.setOnCheckedStateChangeListener { _, ids ->
+                val transport = when {
+                    R.id.chipMasqueH3 in ids -> MASQUE_H3
+                    R.id.chipMasqueH2 in ids -> MASQUE_H2
+                    else -> ""
+                }
+                if (transport != store.masqueFilter().transport) {
+                    store.setMasqueTransport(transport)
+                    updateMasqueFilter()
+                }
+            }
+        }
         selectedScope = store.getWarpScanScope()
         val initialChipId = when (selectedScope) {
             "only_8x" -> R.id.chipScope8x
@@ -79,14 +108,20 @@ class WarpNodesFragment : Fragment() {
                 checkedIds.contains(R.id.chipScopeDual) -> "dual"
                 else -> "all"
             }
-            store.setWarpScanScope(selectedScope)
+            if (selectedScope != store.getWarpScanScope()) {
+                store.setWarpScanScope(selectedScope)
+                if (masque) updateMasqueFilter()
+            }
         }
 
         adapter = WarpNodeAdapter { node ->
             val host = activity as? MainActivity ?: return@WarpNodeAdapter
             val runtime = VpnRuntimeState.snapshot.value
+            val protocol = store.getWarpProtocol()
+            if (!protocol.accepts(node) || (node.isMasque && !store.masqueFilter().accepts(node))) return@WarpNodeAdapter
             val alreadyDirect = runtime.state == ConnectionState.CONNECTED &&
-                runtime.mode == ProxyMode.WARP_DIRECT && runtime.activeWarpEndpoint == node.address
+                runtime.mode == ProxyMode.WARP_DIRECT && runtime.activeWarpProtocol == protocol &&
+                runtime.activeWarpEndpoint == node.address && runtime.activeMasqueTransport == node.transport
             WarpScanCoordinator.stopScan(store, adapter.currentItems(), forConnection = true)
             store.selectDirectWarp(node)
             binding.swAutoLowest.isChecked = false
@@ -127,6 +162,12 @@ class WarpNodesFragment : Fragment() {
         }
     }
 
+    private fun updateMasqueFilter() {
+        if (store.getManualWarpNode() == null) store.resetWarpSelection()
+        hasRestoredScroll = false
+        WarpScanCoordinator.reloadNodes(store)
+    }
+
     private fun renderState(
         uiState: WarpScanUiState,
         connection: ConnectionState = VpnRuntimeState.snapshot.value.state
@@ -159,10 +200,14 @@ class WarpNodesFragment : Fragment() {
         if (_binding == null) return
         binding.btnQuickScan.isEnabled = !scanning && canStart
         binding.btnFullScan.isEnabled = !scanning && canStart
-        binding.chipScopeAll.isEnabled = !scanning
-        binding.chipScope8x.isEnabled = !scanning
-        binding.chipScopeIpv6.isEnabled = !scanning
-        binding.chipScopeDual.isEnabled = !scanning
+        val canFilter = !scanning && canStart
+        binding.chipScopeAll.isEnabled = canFilter
+        binding.chipScope8x.isEnabled = canFilter
+        binding.chipScopeIpv6.isEnabled = canFilter
+        binding.chipScopeDual.isEnabled = canFilter
+        binding.chipMasqueAuto.isEnabled = canFilter
+        binding.chipMasqueH3.isEnabled = canFilter
+        binding.chipMasqueH2.isEnabled = canFilter
         binding.btnStopScan.visibility = if (scanning) View.VISIBLE else View.GONE
         binding.progressScan.visibility = if (scanning) View.VISIBLE else View.GONE
     }
@@ -195,7 +240,7 @@ class WarpNodesFragment : Fragment() {
         private var items: List<WarpEndpoint> = emptyList()
         private var autoLowest: Boolean = true
         private var manualSelected: WarpEndpoint? = null
-        private var lowestIp: String? = null
+        private var lowestKey: String? = null
 
         fun currentItems(): List<WarpEndpoint> = items.toList()
 
@@ -206,7 +251,7 @@ class WarpNodesFragment : Fragment() {
             items = list
             autoLowest = auto
             manualSelected = manual
-            lowestIp = items.minByOrNull { it.rttMs }?.ip
+            lowestKey = items.minByOrNull { it.rttMs }?.nodeKey
             notifyDataSetChanged()
         }
 
@@ -227,9 +272,11 @@ class WarpNodesFragment : Fragment() {
             val ctx = holder.itemView.context
             holder.binding.tvEndpoint.text = item.address
             holder.binding.tvRtt.text = "${item.rttMs} ms"
-            val isLowest = lowestIp != null && item.ip == lowestIp
+            val isLowest = lowestKey != null && item.nodeKey == lowestKey
             holder.binding.tvLowestBadge.visibility = if (isLowest) View.VISIBLE else View.GONE
-            if (item.is8x) {
+            if (item.isMasque) {
+                holder.binding.tv8xBadge.visibility = View.GONE
+            } else if (item.is8x) {
                 holder.binding.tv8xBadge.visibility = View.VISIBLE
                 holder.binding.tv8xBadge.text = "8.x"
             } else if (item.isIPv6) {
@@ -240,7 +287,7 @@ class WarpNodesFragment : Fragment() {
             }
 
             val regionText = item.regionDisplay
-            if (regionText.isNotBlank()) {
+            if (!item.isMasque && regionText.isNotBlank()) {
                 holder.binding.tvRegionBadge.visibility = View.VISIBLE
                 holder.binding.tvRegionBadge.text = regionText
             } else {
@@ -257,7 +304,7 @@ class WarpNodesFragment : Fragment() {
             val isSelected = if (autoLowest) {
                 isLowest
             } else {
-                manualSelected?.ip == item.ip && manualSelected?.port == item.port
+                manualSelected?.address == item.address && manualSelected?.transport == item.transport
             }
             holder.binding.cardWarpNode.strokeColor = ContextCompat.getColor(
                 ctx,
@@ -265,6 +312,11 @@ class WarpNodesFragment : Fragment() {
             )
             holder.binding.cardWarpNode.strokeWidth = if (isSelected) 3 else 1
             val parts = buildList {
+                if (item.isMasque) {
+                    add(item.transport)
+                    add(if (item.isIPv6) "IPv6" else "IPv4")
+                    if (regionText.isNotBlank()) add(regionText)
+                }
                 if (item.googleRttMs > 0) add("连通性 ${item.googleRttMs} ms")
                 when {
                     isSelected && autoLowest -> add("自动首选")

@@ -73,7 +73,7 @@ internal class WarpScanRunner {
 }
 
 /** Per-scan cursor, used only by the IO poller. Native rows are unique and
- * sorted by (RTT, IP). Adding a region never changes that key. */
+ * sorted by (RTT, IP, port, transport). Adding a region never changes that key. */
 internal class WarpScanUpdates {
     private var previous: WarpScanProgress? = null
     private var polls = 0
@@ -111,16 +111,21 @@ internal class WarpScanUpdates {
         for (node in changed) {
             while (i < old.size) {
                 val existing = old[i]
-                if (existing.rttMs > node.rttMs ||
-                    (existing.rttMs == node.rttMs && existing.ip >= node.ip)
-                ) break
+                if (compareWarpNodes(existing, node) >= 0) break
                 rows.add(existing)
                 i++
             }
-            if (i < old.size && old[i].ip == node.ip) i++
+            if (i < old.size && old[i].nodeKey == node.nodeKey) i++
             rows.add(node)
         }
         while (i < old.size) rows.add(old[i++])
         return rows
     }
+}
+
+internal fun compareWarpNodes(a: WarpEndpoint, b: WarpEndpoint): Int {
+    if (a.rttMs != b.rttMs) return a.rttMs.compareTo(b.rttMs)
+    if (a.ip != b.ip) return a.ip.compareTo(b.ip)
+    if (a.port != b.port) return a.port.compareTo(b.port)
+    return a.transport.compareTo(b.transport)
 }

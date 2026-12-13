@@ -22,10 +22,10 @@ import com.vegsh.vpn.data.ProxyMode
 import com.vegsh.vpn.data.UpdateChecker
 import com.vegsh.vpn.data.WarpAccount
 import com.vegsh.vpn.data.WarpRepository
+import com.vegsh.vpn.data.WarpRouteHint
 import com.vegsh.vpn.data.WarpScanCoordinator
 import com.vegsh.vpn.data.WarpTransportProtocol
 import com.vegsh.vpn.data.usesWarpNodes
-import com.vegsh.vpn.data.WireGuardNativeConfig
 import com.vegsh.vpn.databinding.FragmentHomeBinding
 import com.vegsh.vpn.vpn.ConnectionState
 import com.vegsh.vpn.vpn.VpnRuntimeSnapshot
@@ -155,7 +155,14 @@ class HomeFragment : Fragment() {
                 else -> WarpTransportProtocol.WIREGUARD
             }
             if (store.getWarpProtocol() != proto) {
-                store.setWarpProtocol(proto)
+                val snap = VpnRuntimeState.snapshot.value
+                val changesMasque = proto == WarpTransportProtocol.MASQUE || store.getWarpProtocol() == WarpTransportProtocol.MASQUE
+                if (changesMasque && (!snap.allowsTemporaryWarp || guestWaitJob?.isActive == true || isBusyProton)) {
+                    syncProtocolToggle(store.getWarpProtocol())
+                    Toast.makeText(requireContext(), "请先结束当前连接或验证，再切换 WARP 协议", Toast.LENGTH_SHORT).show()
+                    return@addOnButtonCheckedListener
+                }
+                WarpScanCoordinator.changeProtocol(store, proto)
             }
             refreshAccountCard()
             refreshTopologyAndPerApp()
@@ -217,7 +224,7 @@ class HomeFragment : Fragment() {
         binding.btnRegisterWarp.text = "注册中…"
         viewLifecycleOwner.lifecycleScope.launch {
             if (proto == WarpTransportProtocol.MASQUE) {
-                val res = warpRepo.registerMasqueAccount()
+                val res = warpRepo.registerMasqueAccount(force = true)
                 if (_binding == null) return@launch
                 binding.btnRegisterWarp.isEnabled = true
                 refreshAccountCard()
@@ -245,7 +252,7 @@ class HomeFragment : Fragment() {
     private fun connectNewProtonGuest() {
         if (isBusyProton) return
         if (!WarpScanCoordinator.state.value.isScanning ||
-            !store.getProxyMode().usesWarpNodes(store.getWarpProtocol())
+            !store.getProxyMode().usesWarpNodes()
         ) {
             registerProtonGuestAccount(connectAfter = true)
             return
@@ -282,7 +289,7 @@ class HomeFragment : Fragment() {
         hvType: String = "",
         pendingUid: String = "",
         pendingToken: String = "",
-        preferredWarpConfig: WireGuardNativeConfig? = null,
+        preferredRoute: WarpRouteHint? = null,
         requireActiveWarp: Boolean = false,
         hvAttempt: Int = 0
     ) {
@@ -301,7 +308,7 @@ class HomeFragment : Fragment() {
                 hvType = hvType,
                 pendingUid = pendingUid,
                 pendingToken = pendingToken,
-                preferredWarpConfig = preferredWarpConfig,
+                preferredRoute = preferredRoute,
                 requireActiveWarp = requireActiveWarp
             )
             if (_binding == null) return@launch
@@ -332,7 +339,7 @@ class HomeFragment : Fragment() {
                                 hvType = solvedType,
                                 pendingUid = err.challenge.pendingUid,
                                 pendingToken = err.challenge.pendingToken,
-                                preferredWarpConfig = err.warpConfigUsed,
+                                preferredRoute = err.routeHint,
                                 requireActiveWarp = err.requireActiveWarp,
                                 hvAttempt = hvAttempt + 1
                             )
@@ -378,7 +385,7 @@ class HomeFragment : Fragment() {
 
         val dialog = ProtonVerifyDialogFragment.newInstance(
             challenge = ex.challenge,
-            warpConfig = ex.warpConfigUsed,
+            routeHint = ex.routeHint,
             requireActiveWarp = ex.requireActiveWarp
         )
         dialog.onVerified = onVerified
@@ -388,8 +395,8 @@ class HomeFragment : Fragment() {
 
     private fun refreshAccountCard() {
         val proto = store.getWarpProtocol()
-        binding.btnRegisterWarp.isEnabled = proto == WarpTransportProtocol.MASQUE ||
-            !WarpScanCoordinator.state.value.isScanning
+        binding.btnRegisterWarp.isEnabled = !WarpScanCoordinator.state.value.isScanning &&
+            (proto != WarpTransportProtocol.MASQUE || VpnRuntimeState.snapshot.value.allowsTemporaryWarp)
         if (proto == WarpTransportProtocol.MASQUE) {
             binding.tvWarpAccountTitle.text = "Cloudflare WARP MASQUE 账号"
             val account: MasqueAccount? = store.getMasqueAccount()
@@ -405,7 +412,8 @@ class HomeFragment : Fragment() {
                 if (account.addressV6.isNotBlank()) {
                     appendLine("内网 IPv6: ${account.addressV6}")
                 }
-                append("端点: ${account.primaryEndpoint}")
+                append("入口 IPv4: ${account.endpointV4}")
+                if (account.endpointV6.isNotBlank()) append("\n入口 IPv6: ${account.endpointV6}")
             }
             return
         }
@@ -475,21 +483,26 @@ class HomeFragment : Fragment() {
         binding.rbChainWarpVpnGate.text = "链式代理（WARP $protoLabel → VPNGate OpenVPN）"
         binding.rbChainWarpProton.text = "链式代理（WARP $protoLabel → Proton VPN）"
 
-        val warpDesc = if (proto == WarpTransportProtocol.MASQUE) {
-            store.getMasqueAccount()?.primaryEndpoint ?: "162.159.198.1:443"
-        } else {
-            val scan = WarpScanCoordinator.state.value
-            val autoLowest = store.isAutoLowestWarp()
-            val first = if (scan.isScanning) scan.firstAvailable else store.getWarpNodes().firstOrNull()
-            val bestWarp = if (autoLowest) first else store.getManualWarpNode() ?: first
-            when {
-                scan.isScanning && scan.firstAvailable == null -> "刷新中…"
-                bestWarp != null -> {
-                    val region = bestWarp.regionDisplay.takeIf { it.isNotBlank() }?.let { "$it · " }.orEmpty()
-                    "${bestWarp.address} ($region${bestWarp.rttMs}ms${if (autoLowest) " · 自动最低延迟" else ""})"
-                }
-                else -> "暂无可用节点"
+        val scan = WarpScanCoordinator.state.value
+        val runtime = VpnRuntimeState.snapshot.value
+        val autoLowest = store.isAutoLowestWarp()
+        val first = if (scan.isScanning) scan.firstAvailable else scan.nodes.firstOrNull() ?: store.getWarpNodes().firstOrNull()
+        val best = if (autoLowest) first else store.getManualWarpNode() ?: first
+        val warpDesc = when {
+            runtime.hasActiveWarp && runtime.activeWarpProtocol == proto -> buildString {
+                append(runtime.activeWarpEndpoint)
+                if (runtime.activeMasqueTransport.isNotBlank()) append(" · ${runtime.activeMasqueTransport}")
+                if (runtime.activeWarpRttMs > 0L) append(" · ${runtime.activeWarpRttMs} ms")
             }
+            scan.isScanning && scan.firstAvailable == null -> "刷新中…"
+            best != null -> buildString {
+                append(best.displayName)
+                if (best.regionDisplay.isNotBlank()) append(" · ${best.regionDisplay}")
+                append(" · ${best.rttMs} ms")
+                if (autoLowest) append(" · 自动最低延迟")
+            }
+            proto == WarpTransportProtocol.MASQUE -> "等待 MASQUE 选点"
+            else -> "暂无可用节点"
         }
 
         val vgNode = store.getSelectedVpnGateNode()
@@ -522,6 +535,10 @@ class HomeFragment : Fragment() {
         val stateOrExitChanged = lastRenderedState != snap.state || lastRenderedExitNode != snap.activeExitNode
         lastRenderedState = snap.state
         lastRenderedExitNode = snap.activeExitNode
+        if (stateOrExitChanged && snap.state != ConnectionState.CONNECTED) {
+            refreshAccountCard()
+            refreshTopologyAndPerApp()
+        }
 
         when (snap.state) {
             ConnectionState.CONNECTED -> {

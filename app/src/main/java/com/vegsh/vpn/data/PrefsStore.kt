@@ -27,8 +27,9 @@ class PrefsStore(context: Context) {
         prefs.edit().putString(KEY_WARP_ACCOUNT, gson.toJson(account)).apply()
     }
 
-    fun getMasqueAccount(): MasqueAccount? {
-        val raw = prefs.getString(KEY_MASQUE_ACCOUNT, null) ?: return null
+    fun getMasqueAccount(helper: Boolean = false): MasqueAccount? {
+        val key = if (helper) KEY_MASQUE_HELPER_ACCOUNT else KEY_MASQUE_ACCOUNT
+        val raw = prefs.getString(key, null) ?: return null
         return try {
             gson.fromJson(raw, MasqueAccount::class.java)?.takeIf { it.isValid }
         } catch (_: Throwable) {
@@ -36,8 +37,9 @@ class PrefsStore(context: Context) {
         }
     }
 
-    fun saveMasqueAccount(account: MasqueAccount) {
-        prefs.edit().putString(KEY_MASQUE_ACCOUNT, gson.toJson(account)).apply()
+    fun saveMasqueAccount(account: MasqueAccount, helper: Boolean = false) {
+        val key = if (helper) KEY_MASQUE_HELPER_ACCOUNT else KEY_MASQUE_ACCOUNT
+        prefs.edit().putString(key, gson.toJson(account)).apply()
     }
 
     fun getWarpProtocol(): WarpTransportProtocol {
@@ -66,28 +68,52 @@ class PrefsStore(context: Context) {
         prefs.edit().putString(KEY_WARP_HELPER_ACCOUNT, gson.toJson(account)).apply()
     }
 
-    fun getWarpNodes(): List<WarpEndpoint> {
-        val raw = prefs.getString(KEY_WARP_NODES, null) ?: return emptyList()
+    private fun warpKey(key: String, protocol: WarpTransportProtocol = getWarpProtocol()): String =
+        if (protocol == WarpTransportProtocol.MASQUE) "masque_$key" else key
+
+    fun getWarpNodes(protocol: WarpTransportProtocol = getWarpProtocol()): List<WarpEndpoint> {
+        val raw = prefs.getString(warpKey(KEY_WARP_NODES, protocol), null) ?: return emptyList()
         return try {
             val type = object : TypeToken<List<WarpEndpoint>>() {}.type
             val list: List<WarpEndpoint> = gson.fromJson(raw, type) ?: emptyList()
-            // Preserve the exact saved order without re-sorting
-            list.distinctBy { it.ip }
-        } catch (_: Throwable) {
+            val filter = if (protocol == WarpTransportProtocol.MASQUE) masqueFilter() else null
+            list.filter { filter?.accepts(it) ?: protocol.accepts(it) }.distinctBy { it.nodeKey }
+        } catch (_: Exception) {
             emptyList()
         }
     }
 
-    fun saveWarpNodes(nodes: List<WarpEndpoint>) {
-        // Preserve the exact display/stop order when persisting
-        val clean = nodes.distinctBy { it.ip }
-        prefs.edit().putString(KEY_WARP_NODES, gson.toJson(clean)).apply()
+    fun saveWarpNodes(nodes: List<WarpEndpoint>, protocol: WarpTransportProtocol = getWarpProtocol()) {
+        val clean = nodes.filter(protocol::accepts).distinctBy { it.nodeKey }
+        prefs.edit().putString(warpKey(KEY_WARP_NODES, protocol), gson.toJson(clean)).apply()
     }
 
-    fun getWarpScanScope(): String = prefs.getString(KEY_WARP_SCAN_SCOPE, "all") ?: "all"
+    fun getWarpScanScope(protocol: WarpTransportProtocol = getWarpProtocol()): String {
+        val scope = prefs.getString(warpKey(KEY_WARP_SCAN_SCOPE, protocol), null)
+        if (protocol != WarpTransportProtocol.MASQUE) return scope ?: "all"
+        return when (scope) {
+            "all", "ipv6" -> scope
+            else -> "dual"
+        }
+    }
 
     fun setWarpScanScope(scope: String) {
-        prefs.edit().putString(KEY_WARP_SCAN_SCOPE, scope).apply()
+        val protocol = getWarpProtocol()
+        if (protocol == WarpTransportProtocol.MASQUE && scope !in listOf("all", "ipv6", "dual")) return
+        prefs.edit().putString(warpKey(KEY_WARP_SCAN_SCOPE, protocol), scope).apply()
+    }
+
+    internal fun masqueFilter(): MasqueFilter {
+        val transport = prefs.getString(KEY_MASQUE_TRANSPORT, null)
+        return MasqueFilter(
+            getWarpScanScope(WarpTransportProtocol.MASQUE),
+            transport?.takeIf { it == MASQUE_H3 || it == MASQUE_H2 }.orEmpty()
+        )
+    }
+
+    internal fun setMasqueTransport(transport: String) {
+        require(transport.isEmpty() || transport == MASQUE_H3 || transport == MASQUE_H2)
+        prefs.edit().putString(KEY_MASQUE_TRANSPORT, transport).apply()
     }
 
     // Keep the old switch key so upgrades respect an existing opt-out.
@@ -119,43 +145,46 @@ class PrefsStore(context: Context) {
         awaitClose { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
     }.conflate().distinctUntilChanged()
 
-    fun isAutoLowestWarp(): Boolean = prefs.getBoolean(KEY_AUTO_LOWEST_WARP, true)
+    fun isAutoLowestWarp(protocol: WarpTransportProtocol = getWarpProtocol()): Boolean =
+        prefs.getBoolean(warpKey(KEY_AUTO_LOWEST_WARP, protocol), true)
 
     fun setAutoLowestWarp(enabled: Boolean) {
-        prefs.edit().putBoolean(KEY_AUTO_LOWEST_WARP, enabled).apply()
+        prefs.edit().putBoolean(warpKey(KEY_AUTO_LOWEST_WARP), enabled).apply()
     }
 
     fun resetWarpSelection() {
+        val protocol = getWarpProtocol()
         prefs.edit()
-            .putBoolean(KEY_AUTO_LOWEST_WARP, true)
-            .remove(KEY_MANUAL_WARP_NODE)
+            .putBoolean(warpKey(KEY_AUTO_LOWEST_WARP, protocol), true)
+            .remove(warpKey(KEY_MANUAL_WARP_NODE, protocol))
             .apply()
     }
 
     fun selectDirectWarp(node: WarpEndpoint) {
+        val protocol = getWarpProtocol()
+        if (!protocol.accepts(node)) return
         prefs.edit()
             .putString(KEY_PROXY_MODE, ProxyMode.WARP_DIRECT.name)
-            .putString(KEY_WARP_PROTOCOL, getWarpProtocol().forScannedNode().name)
-            .putBoolean(KEY_AUTO_LOWEST_WARP, false)
-            .putString(KEY_MANUAL_WARP_NODE, gson.toJson(node))
+            .putBoolean(warpKey(KEY_AUTO_LOWEST_WARP, protocol), false)
+            .putString(warpKey(KEY_MANUAL_WARP_NODE, protocol), gson.toJson(node))
             .apply()
     }
 
-    fun getManualWarpNode(): WarpEndpoint? {
-        val raw = prefs.getString(KEY_MANUAL_WARP_NODE, null) ?: return null
+    fun getManualWarpNode(protocol: WarpTransportProtocol = getWarpProtocol()): WarpEndpoint? {
+        val raw = prefs.getString(warpKey(KEY_MANUAL_WARP_NODE, protocol), null) ?: return null
         return try {
-            gson.fromJson(raw, WarpEndpoint::class.java)
-        } catch (_: Throwable) {
+            gson.fromJson(raw, WarpEndpoint::class.java)?.takeIf {
+                protocol.accepts(it) && (!it.isMasque || masqueFilter().accepts(it))
+            }
+        } catch (_: Exception) {
             null
         }
     }
 
     fun setManualWarpNode(node: WarpEndpoint?) {
-        if (node == null) {
-            prefs.edit().remove(KEY_MANUAL_WARP_NODE).apply()
-        } else {
-            prefs.edit().putString(KEY_MANUAL_WARP_NODE, gson.toJson(node)).apply()
-        }
+        val protocol = getWarpProtocol()
+        if (node != null && !protocol.accepts(node)) return
+        prefs.edit().putString(warpKey(KEY_MANUAL_WARP_NODE, protocol), node?.let { gson.toJson(it) }).apply()
     }
 
     fun getProxyMode(): ProxyMode {
@@ -303,6 +332,8 @@ class PrefsStore(context: Context) {
         const val DEFAULT_LAN_PROXY_PORT = 10808
         private const val KEY_WARP_ACCOUNT = "warp_account"
         private const val KEY_MASQUE_ACCOUNT = "masque_account"
+        private const val KEY_MASQUE_HELPER_ACCOUNT = "masque_helper_account"
+        private const val KEY_MASQUE_TRANSPORT = "masque_transport"
         private const val KEY_WARP_PROTOCOL = "warp_transport_protocol"
         private const val KEY_WARP_HELPER_ACCOUNT = "warp_helper_account"
         private const val KEY_WARP_NODES = "warp_nodes"

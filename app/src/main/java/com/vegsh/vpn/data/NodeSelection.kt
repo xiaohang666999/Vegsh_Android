@@ -1,11 +1,10 @@
 package com.vegsh.vpn.data
 
-// MASQUE has a separate set of TLS endpoints; the scanner returns WireGuard peers.
-fun WarpTransportProtocol.forScannedNode(): WarpTransportProtocol =
-    if (this == WarpTransportProtocol.MASQUE) WarpTransportProtocol.WIREGUARD else this
+fun ProxyMode.usesWarpNodes(): Boolean = this != ProxyMode.VPNGATE_DIRECT
 
-fun ProxyMode.usesWarpNodes(protocol: WarpTransportProtocol): Boolean =
-    this != ProxyMode.VPNGATE_DIRECT && protocol != WarpTransportProtocol.MASQUE
+fun WarpTransportProtocol.accepts(node: WarpEndpoint): Boolean =
+    node.ip.isNotBlank() && node.port in 1..65535 &&
+        (if (this == WarpTransportProtocol.MASQUE) node.isMasque else node.transport.isEmpty())
 
 fun warpCandidates(
     nodes: List<WarpEndpoint>,
@@ -21,7 +20,7 @@ fun warpCandidates(
         add(WarpEndpoint("162.159.193.10", 2408, -1L))
         add(WarpEndpoint("162.159.195.1", 2408, -1L))
         add(WarpEndpoint("188.114.96.1", 2408, -1L))
-    }.filter { it.ip.isNotBlank() && it.port in 1..65535 }.distinctBy { it.address }.take(15)
+    }.filter(WarpTransportProtocol.WIREGUARD::accepts).distinctBy { it.address }.take(15)
 }
 
 fun sortVpnGateNodes(nodes: List<VpnGateNode>): List<VpnGateNode> = nodes.sortedWith(

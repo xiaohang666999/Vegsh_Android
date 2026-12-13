@@ -81,6 +81,7 @@ type ProtonHumanVerificationChallenge struct {
 }
 
 type ProtonGuestRequest struct {
+	MasqueConfig           *MasqueConfig       `json:"masqueConfig,omitempty"`
 	UseWarp                bool                `json:"useWarp"`
 	PreferActiveTunnel     bool                `json:"preferActiveTunnel"`
 	WarpConfig             *WireGuardConfig    `json:"warpConfig,omitempty"`
@@ -95,6 +96,8 @@ type ProtonGuestRequest struct {
 }
 
 type ProtonGuestResponse struct {
+	Masque            *MasqueConnection                 `json:"masque,omitempty"`
+	AuthRejected      bool                              `json:"authRejected,omitempty"`
 	OK                bool                              `json:"ok"`
 	Account           *ProtonGuestAccount               `json:"account,omitempty"`
 	Servers           []ProtonServerNode                `json:"servers,omitempty"`
@@ -104,15 +107,18 @@ type ProtonGuestResponse struct {
 }
 
 type WarpWebProxyRequest struct {
+	ID                 int64            `json:"id"`
+	MasqueConfig       *MasqueConfig    `json:"masqueConfig,omitempty"`
 	PreferActiveTunnel bool             `json:"preferActiveTunnel"`
 	WarpConfig         *WireGuardConfig `json:"warpConfig,omitempty"`
 }
 
 type WarpWebProxyResponse struct {
-	OK        bool   `json:"ok"`
-	Port      int    `json:"port,omitempty"`
-	RouteDesc string `json:"routeDesc,omitempty"`
-	Error     string `json:"error,omitempty"`
+	AuthRejected bool   `json:"authRejected,omitempty"`
+	OK           bool   `json:"ok"`
+	Port         int    `json:"port,omitempty"`
+	RouteDesc    string `json:"routeDesc,omitempty"`
+	Error        string `json:"error,omitempty"`
 }
 
 type ChainProtonRequest struct {
@@ -146,6 +152,8 @@ func protonServersInRegion(nodes []ProtonServerNode, country string) []ProtonSer
 }
 
 type ChainProtonResponse struct {
+	Masque         *MasqueConnection   `json:"masque,omitempty"`
+	AuthRejected   bool                `json:"authRejected,omitempty"`
 	OK             bool                `json:"ok"`
 	AssignedIP     string              `json:"assignedIp"`
 	SelectedIndex  int                 `json:"selectedIndex"`
@@ -767,13 +775,15 @@ func RegisterOrRefreshProtonGuest(reqJSON string) string {
 	var dialFn func(ctx context.Context, network, addr string) (net.Conn, error)
 	var resolver *net.Resolver
 	routeDesc := "直连网络"
-	if req.UseWarp || req.PreferActiveTunnel {
-		route, err := globalEngine.warpForRequest(ctx, cancel, req.PreferActiveTunnel, req.WarpConfig)
+	var selectedMasque *MasqueConnection
+	if req.UseWarp || req.PreferActiveTunnel || req.MasqueConfig != nil {
+		route, err := globalEngine.warpForRequest(ctx, cancel, req.PreferActiveTunnel, req.WarpConfig, req.MasqueConfig)
 		if err != nil {
-			b, _ := json.Marshal(ProtonGuestResponse{Error: err.Error()})
+			b, _ := json.Marshal(ProtonGuestResponse{Error: err.Error(), AuthRejected: errors.Is(err, errMasqueCredentials)})
 			return string(b)
 		}
 		defer route.close()
+		selectedMasque = route.info
 		dialFn = route.net.DialContext
 		resolver = makeNetstackDNSResolver(route.net)
 		routeDesc = route.label()
@@ -835,7 +845,7 @@ func RegisterOrRefreshProtonGuest(reqJSON string) string {
 
 	acc, servers, err := runFlow(api)
 	if err != nil {
-		resp := ProtonGuestResponse{OK: false, RouteDesc: routeDesc, Error: err.Error()}
+		resp := ProtonGuestResponse{OK: false, Masque: selectedMasque, RouteDesc: routeDesc, Error: err.Error()}
 		var hvErr *protonHVError
 		if errors.As(err, &hvErr) {
 			ch := hvErr.Challenge
@@ -846,6 +856,7 @@ func RegisterOrRefreshProtonGuest(reqJSON string) string {
 	}
 
 	b, _ := json.Marshal(ProtonGuestResponse{
+		Masque:    selectedMasque,
 		OK:        true,
 		Account:   acc,
 		Servers:   servers,
@@ -925,7 +936,7 @@ func (e *netstackWGEndpoint) DstIP() netip.Addr { return e.addrPort.Addr() }
 func (e *netstackWGEndpoint) SrcIP() netip.Addr { return netip.Addr{} }
 
 type netstackUDPBind struct {
-	tnet   *netstack.Net
+	tnet   tunnelNetwork
 	target netip.AddrPort
 
 	mu      sync.Mutex
@@ -933,7 +944,7 @@ type netstackUDPBind struct {
 	closed  atomic.Bool
 }
 
-func newNetstackUDPBind(tnet *netstack.Net, target netip.AddrPort) *netstackUDPBind {
+func newNetstackUDPBind(tnet tunnelNetwork, target netip.AddrPort) *netstackUDPBind {
 	return &netstackUDPBind{
 		tnet:   tnet,
 		target: target,
@@ -1060,9 +1071,17 @@ func buildProtonUAPI(privKeyB64, peerPubKeyB64, entryIP string, port int) (strin
 	return sb.String(), nil
 }
 
+// Leave room for the outer IPv6, UDP and WireGuard headers on CONNECT-IP.
+func protonMTU(network tunnelNetwork) int {
+	if _, ok := network.(*masqueNetwork); ok {
+		return 1200
+	}
+	return 1280
+}
+
 func probeProtonThroughWarp(
 	ctx context.Context,
-	warpNet *netstack.Net,
+	warpNet tunnelNetwork,
 	privKeyB64 string,
 	node ProtonServerNode,
 	target *connectivityTarget,
@@ -1085,7 +1104,7 @@ func probeProtonThroughWarp(
 	innerTun, innerNet, err := netstack.CreateNetTUN(
 		[]netip.Addr{netip.MustParseAddr(protonTunnelIPv4)},
 		[]netip.Addr{netip.MustParseAddr(protonTunnelDNS), netip.MustParseAddr("1.1.1.1")},
-		1280,
+		protonMTU(warpNet),
 	)
 	if err != nil {
 		return -1, fmt.Errorf("create inner netstack: %w", err)
@@ -1166,7 +1185,8 @@ func (e *VpnEngine) PrepareChainWarpProton(reqJSON string) string {
 
 	var dev *device.Device
 	var mSess *masqueSession
-	var tnet *netstack.Net
+	var selectedMasque *MasqueConnection
+	var tnet tunnelNetwork
 	hop1Endpoint := req.WarpConfig.Endpoint
 	if req.UseMasque {
 		hop1Endpoint = req.MasqueConfig.Endpoint
@@ -1182,8 +1202,7 @@ func (e *VpnEngine) PrepareChainWarpProton(reqJSON string) string {
 			go d.Close()
 		}
 		if mSess != nil {
-			ms := mSess
-			go ms.Close()
+			mSess.Close()
 		}
 		e.mu.Lock()
 		if e.attemptID == myID {
@@ -1197,27 +1216,26 @@ func (e *VpnEngine) PrepareChainWarpProton(reqJSON string) string {
 
 	// Phase 1: Establish Hop-1 WARP netstack (WireGuard or MASQUE)
 	if req.UseMasque {
-		mCfg := req.MasqueConfig
-		if mCfg.MTU <= 0 || mCfg.MTU > 1280 {
-			mCfg.MTU = masqueDefaultMTU
-		}
-		dialCtx, dialCancel := context.WithTimeout(rootCtx, 14*time.Second)
-		ms, netObj, merr := startMasqueNetstack(dialCtx, mCfg)
+		dialCtx, dialCancel := context.WithTimeout(rootCtx, 25*time.Second)
+		ms, merr := startMasqueNetstack(dialCtx, req.MasqueConfig, target)
 		dialCancel()
 		if merr != nil {
 			cleanupPending(nil)
 			msg := fmt.Sprintf("第1跳 MASQUE 启动失败: %v", merr)
 			e.setFailed(myID, msg)
-			return marshalResp(ChainProtonResponse{Error: msg})
+			return marshalResp(ChainProtonResponse{Error: msg, AuthRejected: errors.Is(merr, errMasqueCredentials)})
 		}
 		mSess = ms
-		tnet = netObj
+		tnet = ms.network
+		selectedMasque = &ms.info
+		hop1Endpoint = ms.info.Endpoint
 		e.mu.Lock()
 		if e.attemptID != myID {
 			e.mu.Unlock()
 			cleanupPending(nil)
 			return marshalResp(ChainProtonResponse{Error: "连接已取消"})
 		}
+		e.endpoint = hop1Endpoint
 		e.pendingMasque = mSess
 		e.mu.Unlock()
 	} else {
@@ -1283,19 +1301,21 @@ func (e *VpnEngine) PrepareChainWarpProton(reqJSON string) string {
 		}
 	}
 
-	probeCtx, probeCancel := context.WithTimeout(rootCtx, 5*time.Second)
-	probeConn, probeErr := tnet.DialContext(probeCtx, "tcp", "1.1.1.1:443")
-	probeCancel()
-	if probeErr != nil {
-		cleanupPending(dev)
-		if e.isAborted(myID) || rootCtx.Err() != nil {
-			return marshalResp(ChainProtonResponse{Error: "连接已取消"})
+	if !req.UseMasque {
+		probeCtx, probeCancel := context.WithTimeout(rootCtx, 5*time.Second)
+		probeConn, probeErr := tnet.DialContext(probeCtx, "tcp", "1.1.1.1:443")
+		probeCancel()
+		if probeErr != nil {
+			cleanupPending(dev)
+			if e.isAborted(myID) || rootCtx.Err() != nil {
+				return marshalResp(ChainProtonResponse{Error: "连接已取消"})
+			}
+			msg := fmt.Sprintf("第1跳 WARP (%s) 无响应，请检查网络或切换节点", hop1Endpoint)
+			e.setFailed(myID, msg)
+			return marshalResp(ChainProtonResponse{Error: msg})
 		}
-		msg := fmt.Sprintf("第1跳 WARP (%s) 无响应，请检查网络或切换节点", hop1Endpoint)
-		e.setFailed(myID, msg)
-		return marshalResp(ChainProtonResponse{Error: msg})
+		_ = probeConn.Close()
 	}
-	_ = probeConn.Close()
 
 	// Phase 2: Ensure Proton guest account & certificate are valid (through Hop-1 WARP!)
 	acc := req.Account
@@ -1431,6 +1451,7 @@ func (e *VpnEngine) PrepareChainWarpProton(reqJSON string) string {
 
 		win := cand
 		return marshalResp(ChainProtonResponse{
+			Masque:         selectedMasque,
 			OK:             true,
 			AssignedIP:     protonTunnelIPv4,
 			SelectedIndex:  trial.sourceIndex,
@@ -1490,7 +1511,7 @@ func (e *VpnEngine) AttachTunToProton(tunFd int, reqJSON string) error {
 		return fmt.Errorf("create proton tun from fd %d: %w", tunFd, err)
 	}
 
-	mux, muxErr := NewTunnelMux("10.2.0.2", "", 1280)
+	mux, muxErr := NewTunnelMux("10.2.0.2", "", protonMTU(warpNet))
 	var protonTun tun.Device = tunDev
 	if muxErr == nil && mux != nil {
 		protonTun = WrapTunWithMux(tunDev, mux)
@@ -1525,6 +1546,7 @@ func (e *VpnEngine) AttachTunToProton(tunFd int, reqJSON string) error {
 	e.rxBytes.Store(0)
 	e.txBytes.Store(0)
 	e.mu.Unlock()
+	e.watchMasque(myID, masqueSess)
 	return nil
 }
 
@@ -1532,47 +1554,70 @@ func (e *VpnEngine) AttachTunToProton(tunFd int, reqJSON string) error {
 // Local Loopback HTTP/CONNECT Proxy via WARP netstack (for WebView CAPTCHA)
 // =========================================================================
 
-var warpWebProxyMu sync.Mutex
-var warpWebProxyListener net.Listener
-var warpWebProxyRoute *warpRequestRoute
+// A dismissed WebView must cancel its outstanding dial without invalidating
+// the next challenge or taking ownership of the VPN's first hop.
+var webProxy struct {
+	sync.Mutex
+	id, retired int64
+	cancel      context.CancelFunc
+	done        chan struct{}
+}
 
-func StopWarpWebProxy() {
-	warpWebProxyMu.Lock()
-	ln := warpWebProxyListener
-	route := warpWebProxyRoute
-	warpWebProxyListener, warpWebProxyRoute = nil, nil
-	warpWebProxyMu.Unlock()
-	if ln != nil {
-		_ = ln.Close()
+func StopWarpWebProxy(id int64) {
+	webProxy.Lock()
+	webProxy.retired = max(webProxy.retired, id)
+	var done chan struct{}
+	if id == webProxy.id && webProxy.cancel != nil {
+		webProxy.cancel()
+		done = webProxy.done
 	}
-	route.close()
+	webProxy.Unlock()
+	if done != nil {
+		<-done
+	}
 }
 
 func StartWarpWebProxy(reqJSON string) string {
-	StopWarpWebProxy()
-
+	fail := func(err error) string {
+		b, _ := json.Marshal(WarpWebProxyResponse{Error: err.Error(), AuthRejected: errors.Is(err, errMasqueCredentials)})
+		return string(b)
+	}
 	var req WarpWebProxyRequest
 	if err := json.Unmarshal([]byte(reqJSON), &req); err != nil {
-		b, _ := json.Marshal(WarpWebProxyResponse{OK: false, Error: "invalid proxy request: " + err.Error()})
-		return string(b)
+		return fail(err)
 	}
-
-	route, err := globalEngine.warpForRequest(context.Background(), nil, req.PreferActiveTunnel, req.WarpConfig)
+	webProxy.Lock()
+	if req.ID <= webProxy.retired || req.ID < webProxy.id {
+		webProxy.Unlock()
+		return fail(context.Canceled)
+	}
+	previous := webProxy.done
+	if webProxy.cancel != nil {
+		webProxy.cancel()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	webProxy.id, webProxy.cancel, webProxy.done = req.ID, cancel, done
+	webProxy.Unlock()
+	if previous != nil {
+		<-previous
+	}
+	route, err := globalEngine.warpForRequest(ctx, cancel, req.PreferActiveTunnel, req.WarpConfig, req.MasqueConfig)
 	if err != nil {
-		b, _ := json.Marshal(WarpWebProxyResponse{Error: err.Error()})
-		return string(b)
+		cancel()
+		close(done)
+		return fail(err)
 	}
 	tnet, routeDesc := route.net, route.label()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
+		cancel()
 		route.close()
-		b, _ := json.Marshal(WarpWebProxyResponse{Error: "绑定本地代理端口失败: " + err.Error()})
-		return string(b)
+		close(done)
+		return fail(err)
 	}
 	port := ln.Addr().(*net.TCPAddr).Port
-	warpWebProxyMu.Lock()
-	warpWebProxyListener, warpWebProxyRoute = ln, route
-	warpWebProxyMu.Unlock()
+	context.AfterFunc(ctx, func() { _ = ln.Close() })
 
 	resolver := makeNetstackDNSResolver(tnet)
 	dialViaWarp := func(ctx context.Context, network, address string) (net.Conn, error) {
@@ -1606,12 +1651,20 @@ func StartWarpWebProxy(reqJSON string) string {
 	}
 
 	go func() {
+		var clients sync.WaitGroup
+		defer func() {
+			cancel()
+			clients.Wait()
+			plainTransport.CloseIdleConnections()
+			route.close()
+			close(done)
+		}()
 		for {
 			clientConn, aerr := ln.Accept()
 			if aerr != nil {
 				return
 			}
-			go handleWarpWebProxyConn(clientConn, dialViaWarp, plainTransport)
+			clients.Go(func() { handleWarpWebProxyConn(ctx, clientConn, dialViaWarp, plainTransport) })
 		}
 	}()
 
@@ -1624,11 +1677,14 @@ func StartWarpWebProxy(reqJSON string) string {
 }
 
 func handleWarpWebProxyConn(
+	ctx context.Context,
 	clientConn net.Conn,
 	dialFn func(ctx context.Context, network, addr string) (net.Conn, error),
 	tr *http.Transport,
 ) {
 	defer clientConn.Close()
+	stop := context.AfterFunc(ctx, func() { _ = clientConn.Close() })
+	defer stop()
 	br := bufio.NewReader(clientConn)
 	req, err := http.ReadRequest(br)
 	if err != nil {
@@ -1640,7 +1696,7 @@ func handleWarpWebProxyConn(
 		if !strings.Contains(target, ":") {
 			target += ":443"
 		}
-		dCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		dCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		upstream, derr := dialFn(dCtx, "tcp", target)
 		cancel()
 		if derr != nil {
@@ -1648,6 +1704,8 @@ func handleWarpWebProxyConn(
 			return
 		}
 		defer upstream.Close()
+		closeRemote := context.AfterFunc(ctx, func() { _ = upstream.Close() })
+		defer closeRemote()
 		_, _ = io.WriteString(clientConn, "HTTP/1.1 200 Connection Established\r\n\r\n")
 
 		var wg sync.WaitGroup
@@ -1682,7 +1740,7 @@ func handleWarpWebProxyConn(
 	req.Header.Del("Proxy-Authenticate")
 	req.Header.Del("Proxy-Authorization")
 
-	resp, rerr := tr.RoundTrip(req)
+	resp, rerr := tr.RoundTrip(req.WithContext(ctx))
 	if rerr != nil {
 		_, _ = io.WriteString(clientConn, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 		return

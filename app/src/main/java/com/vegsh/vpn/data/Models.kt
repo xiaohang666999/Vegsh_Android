@@ -28,8 +28,12 @@ data class WarpEndpoint(
     val rttMs: Long = 9999L,
     val googleRttMs: Long = 0L,
     val colo: String = "",
-    val region: String = ""
+    val region: String = "",
+    val transport: String = ""
 ) {
+    val isMasque: Boolean get() = transport == MASQUE_H3 || transport == MASQUE_H2
+    val nodeKey: String get() = if (isMasque) "$transport|$address" else ip
+    val displayName: String get() = if (isMasque) "$address · $transport" else address
     val isIPv6: Boolean get() = ip.contains(":")
     val address: String get() = if (isIPv6) "[$ip]:$port" else "$ip:$port"
     val is8x: Boolean get() = ip.startsWith("8.")
@@ -59,6 +63,7 @@ data class WarpScanRequest(
     val timeoutMs: Int = 1150,
     val maxIps: Int = 0,
     val scanId: Long = 0L,
+    val masqueConfig: MasqueNativeConfig? = null,
     val connectivityUrl: String = DEFAULT_CONNECTIVITY_URL
 )
 
@@ -71,8 +76,10 @@ data class WarpScanProgress(
     val googleFailed: Long = 0L,
     val phase: String = "",
     val nodes: List<WarpEndpoint>? = emptyList(),
-    val revision: Long = 0L
-)
+    val revision: Long = 0L,
+    val error: String = "",
+    override val authRejected: Boolean = false
+) : MasqueResult
 
 data class WireGuardNativeConfig(
     val privateKey: String,
@@ -154,7 +161,7 @@ data class ChainVpnGateCandidate(
 )
 
 data class ChainConnectRequest(
-    val warpConfig: WireGuardNativeConfig,
+    val warpConfig: WireGuardNativeConfig? = null,
     val useMasque: Boolean = false,
     val masqueConfig: MasqueNativeConfig? = null,
     val candidates: List<ChainVpnGateCandidate>,
@@ -172,8 +179,10 @@ data class ChainConnectResponse(
     val selectedLabel: String = "",
     val google204Ms: Long = -1L,
     val triedCount: Int = 0,
-    val error: String = ""
-)
+    val error: String = "",
+    val masque: MasqueConnection? = null,
+    override val authRejected: Boolean = false
+) : MasqueResult
 
 data class VpnGateTestTarget(
     val key: String = "",
@@ -184,6 +193,7 @@ data class VpnGateTestTarget(
 )
 
 data class VpnGateTestRequest(
+    val masqueConfig: MasqueNativeConfig? = null,
     val useWarp: Boolean = true,
     val preferActiveTunnel: Boolean = true,
     val warpConfig: WireGuardNativeConfig? = null,
@@ -207,10 +217,12 @@ data class VpnGateTestProgress(
     val phase: String = "",
     val routeDesc: String = "",
     val error: String = "",
-    val results: List<VpnGate204Result>? = emptyList()
-)
+    val results: List<VpnGate204Result>? = emptyList(),
+    override val authRejected: Boolean = false
+) : MasqueResult
 
 data class VpnGateFetchRequest(
+    val masqueConfig: MasqueNativeConfig? = null,
     val useWarp: Boolean = true,
     val preferActiveTunnel: Boolean = true,
     val warpConfig: WireGuardNativeConfig? = null,
@@ -223,8 +235,9 @@ data class VpnGateFetchResponse(
     val viaWarp: Boolean = false,
     val warpEndpoint: String = "",
     val routeDesc: String = "",
-    val error: String = ""
-)
+    val error: String = "",
+    override val authRejected: Boolean = false
+) : MasqueResult
 
 data class VpnGateFetchResult(
     val nodes: List<VpnGateNode>,
@@ -276,6 +289,7 @@ data class ProtonHumanVerificationChallenge(
 )
 
 data class ProtonGuestRequest(
+    val masqueConfig: MasqueNativeConfig? = null,
     val useWarp: Boolean = true,
     val preferActiveTunnel: Boolean = true,
     val warpConfig: WireGuardNativeConfig? = null,
@@ -295,10 +309,14 @@ data class ProtonGuestResponse(
     val servers: List<ProtonServerNode>? = emptyList(),
     val routeDesc: String = "",
     val error: String = "",
-    val humanVerification: ProtonHumanVerificationChallenge? = null
-)
+    val humanVerification: ProtonHumanVerificationChallenge? = null,
+    val masque: MasqueConnection? = null,
+    override val authRejected: Boolean = false
+) : MasqueResult
 
 data class WarpWebProxyRequest(
+    val id: Long,
+    val masqueConfig: MasqueNativeConfig? = null,
     val preferActiveTunnel: Boolean = false,
     val warpConfig: WireGuardNativeConfig? = null
 )
@@ -307,8 +325,9 @@ data class WarpWebProxyResponse(
     val ok: Boolean = false,
     val port: Int = 0,
     val routeDesc: String = "",
-    val error: String = ""
-)
+    val error: String = "",
+    override val authRejected: Boolean = false
+) : MasqueResult
 
 data class WarpGoogleProbeRequest(
     val warpConfig: WireGuardNativeConfig,
@@ -323,7 +342,7 @@ data class WarpGoogleProbeResponse(
 )
 
 data class ChainProtonRequest(
-    val warpConfig: WireGuardNativeConfig,
+    val warpConfig: WireGuardNativeConfig? = null,
     val useMasque: Boolean = false,
     val masqueConfig: MasqueNativeConfig? = null,
     val account: ProtonGuestAccount,
@@ -347,8 +366,10 @@ data class ChainProtonResponse(
     val triedCount: Int = 0,
     val updatedAccount: ProtonGuestAccount? = null,
     val updatedServers: List<ProtonServerNode>? = emptyList(),
-    val error: String = ""
-)
+    val error: String = "",
+    val masque: MasqueConnection? = null,
+    override val authRejected: Boolean = false
+) : MasqueResult
 
 data class AttachProtonRequest(
     val wgPrivateKeyBase64: String,
@@ -369,21 +390,17 @@ data class MasqueAccount(
     val token: String = "",
     val privateKey: String = "",
     val endpointPublicKey: String = "",
-    val endpointV4: String = "162.159.198.1",
-    val ports: List<Int> = listOf(443, 8443, 4443, 500, 4500),
+    val endpointV4: String = MASQUE_V4,
+    val endpointV6: String = "",
+    val endpointH2V4: String = "",
+    val endpointH2V6: String = "",
+    val ports: List<Int> = MASQUE_PORTS,
     val addressV4: String = "172.16.0.2",
     val addressV6: String = "",
     val registeredAt: Long = 0L
 ) {
     val isValid: Boolean
         get() = privateKey.isNotBlank() && endpointPublicKey.isNotBlank()
-
-    val primaryEndpoint: String
-        get() {
-            val host = endpointV4.ifBlank { "162.159.198.1" }
-            val port = ports.firstOrNull { it > 0 } ?: 443
-            return "$host:$port"
-        }
 }
 
 data class MasqueRegisterResponse(
@@ -392,12 +409,36 @@ data class MasqueRegisterResponse(
     val token: String = "",
     val privateKey: String = "",
     val endpointPublicKey: String = "",
-    val endpointV4: String = "162.159.198.1",
+    val endpointV4: String = MASQUE_V4,
+    val endpointV6: String = "",
+    val endpointH2V4: String = "",
+    val endpointH2V6: String = "",
     val ports: List<Int>? = emptyList(),
     val addressV4: String = "172.16.0.2",
     val addressV6: String = "",
     val error: String = ""
 )
+
+interface MasqueResult {
+    val authRejected: Boolean
+}
+
+data class MasqueTarget(val endpoint: String, val transport: String)
+
+data class MasqueConnection(
+    val endpoint: String = "",
+    val transport: String = "",
+    val rttMs: Long = -1L,
+    val checkMs: Long = 0L
+) {
+    val latencyMs: Long get() = checkMs.takeIf { it > 0 } ?: rttMs
+}
+
+data class MasqueStartResponse(
+    val connection: MasqueConnection? = null,
+    val error: String = "",
+    override val authRejected: Boolean = false
+) : MasqueResult
 
 data class MasqueNativeConfig(
     val privateKey: String,
@@ -406,8 +447,10 @@ data class MasqueNativeConfig(
     val addressV4: String = "172.16.0.2",
     val addressV6: String = "",
     val sni: String = "consumer-masque.cloudflareclient.com",
-    val mtu: Int = 1240,
-    val useHttp2: Boolean = false
+    val mtu: Int = 1280,
+    val transport: String,
+    val alternatives: List<MasqueTarget> = emptyList(),
+    val connectivityUrl: String = ""
 )
 
 data class MasqueProbeRequest(
@@ -420,8 +463,10 @@ data class MasqueProbeResponse(
     val ok: Boolean = false,
     val rttMs: Long = -1L,
     val transport: String = "",
-    val error: String = ""
-)
+    val error: String = "",
+    val endpoint: String = "",
+    override val authRejected: Boolean = false
+) : MasqueResult
 
 enum class ProxyMode(val label: String, val protocolDesc: String) {
     WARP_DIRECT("WARP 直连", "WireGuard"),

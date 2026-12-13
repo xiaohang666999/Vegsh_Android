@@ -1,9 +1,9 @@
 # Vegsh
 
-**Vegsh** 是一款基于 Android 平台的自包含多协议 VPN 客户端（当前版本 `v1.2.5`，包名 `com.vegsh.vpn`），内置纯 Go 实现的 **WireGuard (`wireguard-go`) + AmneziaWG (AWG) + MASQUE (RFC 9484 CONNECT-IP over HTTP/3 & HTTP/2) + OpenVPN (`minivpn`) + `gVisor netstack`** 链式代理内核，无需依赖外部 VPN 客户端即可直接完成 **Cloudflare WARP 节点优选、多协议 WARP 直连、VPNGate 链式/直连** 以及 **Proton VPN 游客免邮箱注册 + 链式代理（WARP → Proton VPN）**。
+**Vegsh** 是一款基于 Android 平台的自包含多协议 VPN 客户端（当前版本 `v1.2.6`，包名 `com.vegsh.vpn`），内置纯 Go 实现的 **WireGuard (`wireguard-go`) + AmneziaWG (AWG) + MASQUE (RFC 9484 CONNECT-IP over HTTP/3 & HTTP/2) + OpenVPN (`minivpn`) + `gVisor netstack`** 链式代理内核，无需依赖外部 VPN 客户端即可直接完成 **Cloudflare WARP 节点优选、多协议 WARP 直连、VPNGate 链式/直连** 以及 **Proton VPN 游客免邮箱注册 + 链式代理（WARP → Proton VPN）**。
 
 - **项目主页**：https://github.com/xiaohang666999/Vegsh_Android
-- **Release 下载**：https://github.com/xiaohang666999/Vegsh_Android/releases
+- **历史版本**：https://github.com/xiaohang666999/Vegsh_Android/releases
 
 ---
 
@@ -12,7 +12,7 @@
 ### 1. 三种 WARP 传输协议（主页一键切换）
 - **WireGuard**：默认协议，使用 Curve25519 密钥与 Cloudflare WARP 3 字节 `reserved` 客户端标识。
 - **AWG (AmneziaWG)**：面向 Cloudflare WARP 边缘兼容的混淆模式，每次握手前在同一 UDP 五元组上发送 QUIC 风格 CPS 协议特征伪装包（`I1`）及随机垃圾包（`Jc=3, Jmin=64, Jmax=128`），直接复用现有 WARP 账号与扫描节点。
-- **MASQUE**：基于 RFC 9484 CONNECT-IP（ECDSA P-256 客户端证书 + 边缘公钥校验），优先使用 **HTTP/3 over QUIC**，UDP/QUIC 受限时自动回落 **HTTP/2 over TCP/443**。
+- **MASQUE**：基于 RFC 9484 CONNECT-IP（ECDSA P-256 客户端证书 + 边缘公钥校验），支持 **HTTP/3（QUIC）** 和 **HTTP/2（TCP/443）**。使用独立的 Cloudflare WARP 设备、节点缓存和选点设置。首次使用自动注册，凭据被拒绝时重新注册一次。
 
 ### 2. 四种连接模式
 - **WARP 直连（WireGuard / AWG / MASQUE）**：自动注册 Cloudflare WARP 账号与密钥，按所选传输协议建立隧道。
@@ -32,9 +32,12 @@
 ### 5. WARP 节点
 - 未连接时启动应用，按上次的扫描范围快速刷新，自动选择本轮按延迟排序的第一项。连接中或已连接时再次打开应用，不自动刷新或重置选择。
 - 刷新期间请求连接，首个可用节点出现后停止探测，底层扫描退出后立即连接，不用旧缓存代替本轮结果。启用连通性测试时，仅通过验证的节点可用。等待可取消，扫描失败或停止且无新节点时不发起连接。
-- 点击列表中的节点即切换至 WARP 直连并锁定其 IP 和端口。AWG 保留原协议；MASQUE 使用独立端点，因此手动点选 WireGuard 节点时会切到 WireGuard。仅 VPNGate 直连和 MASQUE 连接不依赖此列表。
-- 快速刷新采用 32 路握手、12 路验证；全量扫描采用 40 路握手、14 路验证。已连接时手动扫描不降低并发。快速刷新对每个地址最多尝试 3 个端口，优先复用本轮有响应的端口。全量扫描保留完整端口列表。连通性验证通过即显示节点，地区查询不阻塞首个结果。扫描的短时验证隧道一次只收发单个数据包；不改变常驻 VPN 的收发配置。
-- 支持 IPv4、IPv6、双栈、仅 8.x 以及手动全量扫描。WARP 已连接时，手动扫描使用独立账号，Proton 和 VPNGate 刷新复用现有 WARP 隧道。
+- 点击节点即可按当前协议直连。MASQUE 锁定 IP、端口和传输方式；同一地址的 H3 和 H2 分开显示。切换到链式模式后可继续使用所选首跳。仅 VPNGate 直连不依赖 WARP 节点。
+- **MASQUE 扫描**：按设备配置及消费版 WARP 入口尝试 IPv4、IPv6 或双栈。可选自动、仅 HTTP/3、仅 HTTP/2。使用真实 CONNECT-IP 握手计时；开启连通性测试后，还会通过同一隧道验证网址并单独显示耗时。快速刷新优先常用端口；全量扫描扩展 QUIC 候选端口。
+- **MASQUE 重连**：自动选点允许在所选范围内尝试其他端点和传输方式，固定节点时按原选择重连，不切换为 WireGuard。会话意外断开时尝试恢复，每分钟最多一次。通知中的「刷新并切换」可主动替换失效节点。实际地址与传输方式显示在主页。
+- **MASQUE 出口操作**：已连接时，VPNGate 列表、延迟测试、Proton 注册、证书、列表和人机验证复用当前首跳。未连接时按 MASQUE 配置建立临时隧道，验证代理不可用时提示重试，不绕过隧道直连。Proton 和 VPNGate 的第二跳协议不变。
+- **WireGuard / AWG 扫描**：快速刷新采用 32 路握手、12 路验证；全量扫描采用 40 路握手、14 路验证。已连接时手动扫描不降低并发。快速刷新对每个地址最多尝试 3 个端口，优先复用本轮有响应的端口。全量扫描保留完整端口列表。连通性验证通过即显示节点，地区查询不阻塞首个结果。扫描的短时验证隧道一次只收发单个数据包；不改变常驻 VPN 的收发配置。
+- WireGuard / AWG 支持 IPv4、IPv6、双栈、仅 8.x 以及手动全量扫描。WARP 已连接时，手动扫描使用独立账号，Proton 和 VPNGate 刷新复用现有 WARP 隧道。
 - 设置 → 连通性测试：默认 `https://www.google.com/generate_204`，可改为返回 HTTP 200 或 204 的 HTTP(S) 网址。点击「应用」立即保存；「重置」只把默认网址填回输入框。不要填写包含敏感信息的网址。已启动的批次使用开始时的地址，新扫描、连接和延迟测试使用已应用的地址。
 - 开关关闭时不做自动网址检测；手动 VPNGate 延迟测试仍使用已保存的网址。开启时，已连接隧道每隔 5 秒（前台）或 30 秒（后台）检查连通性，失败后再次确认再提醒；切换网址无需重连。只有首页可见时每秒读取流量，其他页面或后台每 10 秒只检查内核运行状态。
 
@@ -58,9 +61,14 @@ libvegshcore.so (Go CGO Shared Library: arm64-v8a / armeabi-v7a)
   ├── engine.go           # WireGuard / AWG / MASQUE / OpenVPN / Proton 链式核心引擎
   ├── tunnel_mux.go       # 活动隧道 L3 四元组复用器与隧道内连通性探测
   ├── lan_proxy.go        # 局域网共享单端口混合 HTTP / SOCKS5 代理服务器
-  ├── masque.go           # Cloudflare WARP MASQUE 两步注册、H3 QUIC / H2 TCP CONNECT-IP 隧道与连通性探测
+  ├── masque.go           # P-256 认证、H3 QUIC / H2 TCP CONNECT-IP 会话
+  ├── masque_registration.go # Cloudflare WARP MASQUE 设备注册与端点解析
+  ├── masque_scanner.go   # MASQUE 握手、连通性过滤与增量结果
+  ├── masque_network.go   # 双栈网络栈、DNS、Android TUN 收发
+  ├── masque_route.go     # 端点切换、首跳连通性验证与会话绑定
+  ├── packet_link.go      # 扫描与 MASQUE 共用的有界数据包队列
   ├── reserved_bind.go    # WireGuard Reserved 字节注入 + AmneziaWG (AWG) CPS 伪装包与垃圾包混淆 Bind
-  ├── proton.go           # Proton 游客注册、人机验证解析、本地 WARP 网页代理与双重 WG 链路
+  ├── proton.go           # Proton 游客注册、人机验证解析、本地 WARP 网页代理与 Proton 第二跳
   ├── proton_selection.go # WARP 隧道内的 Proton 地区延迟采样与区内低负载优选
   ├── connectivity.go     # 隧道内 HTTP(S) 连通性测试与网址解析
   ├── vpngate_204.go      # VPNGate 延迟测试与 WARP 连接前验证

@@ -17,6 +17,8 @@ import (
 	"golang.zx2c4.com/wireguard/tun/netstack"
 )
 
+const masqueOpenVPNMTU = 1160
+
 // Probe on a temporary IP stack attached to the established OpenVPN tunnel.
 func probeOpenVPNConnectivity(
 	ctx context.Context,
@@ -24,16 +26,21 @@ func probeOpenVPNConnectivity(
 	assignedIP string,
 	target *connectivityTarget,
 	ip string,
+	viaMasque bool,
 ) (int64, error) {
 	localAddr, err := netip.ParseAddr(strings.TrimSpace(assignedIP))
 	if err != nil || !localAddr.Is4() {
 		localAddr = netip.MustParseAddr("10.211.1.2")
 	}
 
+	mtu := 1400
+	if viaMasque {
+		mtu = masqueOpenVPNMTU
+	}
 	netTun, tnet, err := netstack.CreateNetTUN(
 		[]netip.Addr{localAddr},
 		[]netip.Addr{netip.MustParseAddr("8.8.8.8"), netip.MustParseAddr("1.1.1.1")},
-		1400,
+		mtu,
 	)
 	if err != nil {
 		return -1, fmt.Errorf("create probe netstack: %w", err)
@@ -116,6 +123,7 @@ type VpnGateTestTarget struct {
 }
 
 type VpnGateTestRequest struct {
+	MasqueConfig       *MasqueConfig       `json:"masqueConfig,omitempty"`
 	ConnectivityURL    string              `json:"connectivityUrl"`
 	UseWarp            bool                `json:"useWarp"`
 	PreferActiveTunnel bool                `json:"preferActiveTunnel"`
@@ -132,14 +140,15 @@ type VpnGate204Result struct {
 }
 
 type VpnGateTestProgress struct {
-	Testing   bool               `json:"testing"`
-	Tested    int                `json:"tested"`
-	Total     int                `json:"total"`
-	Passed    int                `json:"passed"`
-	Phase     string             `json:"phase"`
-	RouteDesc string             `json:"routeDesc,omitempty"`
-	Error     string             `json:"error,omitempty"`
-	Results   []VpnGate204Result `json:"results"`
+	AuthRejected bool               `json:"authRejected,omitempty"`
+	Testing      bool               `json:"testing"`
+	Tested       int                `json:"tested"`
+	Total        int                `json:"total"`
+	Passed       int                `json:"passed"`
+	Phase        string             `json:"phase"`
+	RouteDesc    string             `json:"routeDesc,omitempty"`
+	Error        string             `json:"error,omitempty"`
+	Results      []VpnGate204Result `json:"results"`
 }
 
 var (
@@ -222,15 +231,18 @@ func RunVpnGate204Tests(reqJSON string) string {
 	var dialFn func(ctx context.Context, network, addr string) (net.Conn, error)
 	var resolver *net.Resolver
 	routeDesc := "直连网络"
-	if req.UseWarp || req.PreferActiveTunnel {
-		route, err := globalEngine.warpForRequest(ctx, cancel, req.PreferActiveTunnel, &req.WarpConfig)
+	viaMasque := false
+	if req.UseWarp || req.PreferActiveTunnel || req.MasqueConfig != nil {
+		route, err := globalEngine.warpForRequest(ctx, cancel, req.PreferActiveTunnel, &req.WarpConfig, req.MasqueConfig)
 		if err != nil {
 			vgTestMu.Lock()
 			vgTestState.Error = err.Error()
+			vgTestState.AuthRejected = errors.Is(err, errMasqueCredentials)
 			vgTestMu.Unlock()
 			return GetVpnGateTestProgressJSON()
 		}
 		defer route.close()
+		viaMasque = route.info != nil
 		if route.temporary != nil {
 			pCtx, pCancel := context.WithTimeout(ctx, 5*time.Second)
 			pc, perr := route.net.DialContext(pCtx, "tcp", "1.1.1.1:80")
@@ -283,7 +295,7 @@ func RunVpnGate204Tests(reqJSON string) string {
 				if ctx.Err() != nil {
 					return
 				}
-				rtt, errMsg := testSingleVpnGate204(ctx, dialFn, target.OvpnDecoded, check, ip, perNodeTimeout)
+				rtt, errMsg := testSingleVpnGate204(ctx, dialFn, target.OvpnDecoded, check, ip, perNodeTimeout, viaMasque)
 				vgTestMu.Lock()
 				vgTestState.Tested++
 				if rtt > 0 {
@@ -328,6 +340,7 @@ func testSingleVpnGate204(
 	ovpnRaw string,
 	target *connectivityTarget, ip string,
 	totalTimeout time.Duration,
+	viaMasque bool,
 ) (int64, string) {
 	opts, err := ParseOpenVPNConfig(ovpnRaw)
 	if err != nil {
@@ -362,7 +375,7 @@ func testSingleVpnGate204(
 
 	// Phase 2: Check the configured URL inside the OpenVPN TUN
 	pingCtx, pingCancel := context.WithTimeout(nodeCtx, 4500*time.Millisecond)
-	rttMs, err := probeOpenVPNConnectivity(pingCtx, ovpnTun, assignedIP, target, ip)
+	rttMs, err := probeOpenVPNConnectivity(pingCtx, ovpnTun, assignedIP, target, ip, viaMasque)
 	pingCancel()
 	if err != nil {
 		return -1, err.Error()
@@ -388,6 +401,27 @@ type WarpGoogleProbeResponse struct {
 
 var warpProbeMu sync.Mutex
 var warpProbeCancel context.CancelFunc
+var warpProbeGeneration uint64
+
+func beginWarpProbe(timeout time.Duration) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	warpProbeMu.Lock()
+	if warpProbeCancel != nil {
+		warpProbeCancel()
+	}
+	warpProbeGeneration++
+	id := warpProbeGeneration
+	warpProbeCancel = cancel
+	warpProbeMu.Unlock()
+	return ctx, func() {
+		cancel()
+		warpProbeMu.Lock()
+		if id == warpProbeGeneration {
+			warpProbeCancel = nil
+		}
+		warpProbeMu.Unlock()
+	}
+}
 
 func CancelWarpGoogleProbe() {
 	warpProbeMu.Lock()
@@ -422,20 +456,8 @@ func ProbeWarpGoogle204(reqJSON string) string {
 		req.TimeoutMs = 5000
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(req.TimeoutMs)*time.Millisecond)
-	warpProbeMu.Lock()
-	if warpProbeCancel != nil {
-		warpProbeCancel()
-	}
-	warpProbeCancel = cancel
-	warpProbeMu.Unlock()
-
-	defer func() {
-		cancel()
-		warpProbeMu.Lock()
-		warpProbeCancel = nil
-		warpProbeMu.Unlock()
-	}()
+	ctx, cancel := beginWarpProbe(time.Duration(req.TimeoutMs) * time.Millisecond)
+	defer cancel()
 
 	cfg := req.WarpConfig
 	if cfg.MTU <= 0 || cfg.MTU > 1280 {
