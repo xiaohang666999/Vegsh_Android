@@ -83,7 +83,6 @@ type ProtonHumanVerificationChallenge struct {
 type ProtonGuestRequest struct {
 	UseWarp                bool                `json:"useWarp"`
 	PreferActiveTunnel     bool                `json:"preferActiveTunnel"`
-	ReusedPrimaryKey       bool                `json:"reusedPrimaryKey"`
 	WarpConfig             *WireGuardConfig    `json:"warpConfig,omitempty"`
 	Account                *ProtonGuestAccount `json:"account,omitempty"`
 	ForceNewAccount        bool                `json:"forceNewAccount"`
@@ -105,9 +104,8 @@ type ProtonGuestResponse struct {
 }
 
 type WarpWebProxyRequest struct {
-	UseWarp          bool             `json:"useWarp"`
-	ReusedPrimaryKey bool             `json:"reusedPrimaryKey,omitempty"`
-	WarpConfig       *WireGuardConfig `json:"warpConfig,omitempty"`
+	PreferActiveTunnel bool             `json:"preferActiveTunnel"`
+	WarpConfig         *WireGuardConfig `json:"warpConfig,omitempty"`
 }
 
 type WarpWebProxyResponse struct {
@@ -118,13 +116,17 @@ type WarpWebProxyResponse struct {
 }
 
 type ChainProtonRequest struct {
-	WarpConfig    WireGuardConfig    `json:"warpConfig"`
-	UseMasque     bool               `json:"useMasque,omitempty"`
-	MasqueConfig  MasqueConfig       `json:"masqueConfig,omitempty"`
-	Account       ProtonGuestAccount `json:"account"`
-	Candidates    []ProtonServerNode `json:"candidates"`
-	ExitCountry   string             `json:"exitCountry,omitempty"`
-	PingTimeoutMs int                `json:"pingTimeoutMs"`
+	ConnectivityURL  string             `json:"connectivityUrl"`
+	SkipConnectivity bool               `json:"skipConnectivity"`
+	WarpConfig       WireGuardConfig    `json:"warpConfig"`
+	UseMasque        bool               `json:"useMasque,omitempty"`
+	MasqueConfig     MasqueConfig       `json:"masqueConfig,omitempty"`
+	Account          ProtonGuestAccount `json:"account"`
+	Candidates       []ProtonServerNode `json:"candidates"`
+	ExitCountry      string             `json:"exitCountry,omitempty"`
+	ServerPinned     bool               `json:"serverPinned,omitempty"`
+	ServersFetchedAt int64              `json:"serversFetchedAt,omitempty"`
+	PingTimeoutMs    int                `json:"pingTimeoutMs"`
 }
 
 // Filter both cached candidates and lists fetched inside the tunnel. Keep the
@@ -148,6 +150,7 @@ type ChainProtonResponse struct {
 	AssignedIP     string              `json:"assignedIp"`
 	SelectedIndex  int                 `json:"selectedIndex"`
 	SelectedServer *ProtonServerNode   `json:"selectedServer,omitempty"`
+	RegionRTTMs    int64               `json:"regionRttMs,omitempty"`
 	Google204Ms    int64               `json:"google204Ms"`
 	TriedCount     int                 `json:"triedCount"`
 	UpdatedAccount *ProtonGuestAccount `json:"updatedAccount,omitempty"`
@@ -307,7 +310,9 @@ func parseProtonHVChallenge(raw []byte, pendingUID, pendingToken string) *proton
 	}
 }
 
-func makeNetstackDNSResolver(tnet *netstack.Net) *net.Resolver {
+func makeNetstackDNSResolver(tnet interface {
+	DialContext(context.Context, string, string) (net.Conn, error)
+}) *net.Resolver {
 	return &net.Resolver{
 		PreferGo: true,
 		Dial: func(c context.Context, network, address string) (net.Conn, error) {
@@ -315,11 +320,17 @@ func makeNetstackDNSResolver(tnet *netstack.Net) *net.Resolver {
 			if strings.HasPrefix(network, "tcp") {
 				proto = "tcp"
 			}
-			c1, e1 := tnet.DialContext(c, proto, "1.1.1.1:53")
-			if e1 == nil {
-				return c1, nil
+			query, err := tnet.DialContext(c, proto, "1.1.1.1:53")
+			if err != nil && c.Err() == nil {
+				query, err = tnet.DialContext(c, proto, "8.8.8.8:53")
 			}
-			return tnet.DialContext(c, proto, "8.8.8.8:53")
+			if err == nil {
+				// The resolver sets a deadline but doesn't interrupt a pending
+				// DNS read on early cancellation. Close the socket, not the
+				// device under readers/writers in the temporary netstack.
+				context.AfterFunc(c, func() { _ = query.Close() })
+			}
+			return query, err
 		},
 	}
 }
@@ -755,40 +766,17 @@ func RegisterOrRefreshProtonGuest(reqJSON string) string {
 
 	var dialFn func(ctx context.Context, network, addr string) (net.Conn, error)
 	var resolver *net.Resolver
-	var cleanup func()
 	routeDesc := "直连网络"
-
-	// 1) Fast path: reuse active chain WARP netstack if running (zero extra handshake!)
-	if activeNet, activeEp := globalEngine.getActiveWarpNet(); activeNet != nil {
-		dialFn = activeNet.DialContext
-		resolver = makeNetstackDNSResolver(activeNet)
-		routeDesc = "当前 WARP (" + activeEp + ")"
-	} else if req.UseWarp && req.WarpConfig != nil && req.WarpConfig.PrivateKey != "" && req.WarpConfig.Endpoint != "" {
-		// NOTE: vegsh itself bypasses Android's VpnService TUN via addDisallowedApplication()
-		// to prevent routing loops! Therefore, even when direct WARP VPN is active on Android,
-		// in-process Go sockets do NOT traverse the Android TUN — we MUST spin up an ephemeral
-		// WARP netstack tunnel (just like vpngate_fetch.go) so Proton API works reliably in China!
-		tempDev, tempNet, err := startTempWarpNetstack(ctx, *req.WarpConfig)
+	if req.UseWarp || req.PreferActiveTunnel {
+		route, err := globalEngine.warpForRequest(ctx, cancel, req.PreferActiveTunnel, req.WarpConfig)
 		if err != nil {
-			b, _ := json.Marshal(ProtonGuestResponse{
-				OK:        false,
-				RouteDesc: "WARP (" + req.WarpConfig.Endpoint + ")",
-				Error:     "建立 WARP 通道失败: " + err.Error(),
-			})
+			b, _ := json.Marshal(ProtonGuestResponse{Error: err.Error()})
 			return string(b)
 		}
-		dialFn = tempNet.DialContext
-		resolver = makeNetstackDNSResolver(tempNet)
-		routeDesc = "WARP (" + req.WarpConfig.Endpoint + ")"
-		cleanup = func() {
-			go tempDev.Close()
-			if req.ReusedPrimaryKey {
-				globalEngine.nudgeWireGuardKeepalive()
-			}
-		}
-	}
-	if cleanup != nil {
-		defer cleanup()
+		defer route.close()
+		dialFn = route.net.DialContext
+		resolver = makeNetstackDNSResolver(route.net)
+		routeDesc = route.label()
 	}
 
 	api := newProtonAPIClient(dialFn, resolver)
@@ -867,6 +855,9 @@ func RegisterOrRefreshProtonGuest(reqJSON string) string {
 }
 
 func startTempWarpNetstack(ctx context.Context, cfg WireGuardConfig) (*device.Device, *netstack.Net, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
 	uapi, err := buildWireGuardUAPI(cfg)
 	if err != nil {
 		return nil, nil, err
@@ -895,14 +886,21 @@ func startTempWarpNetstack(ctx context.Context, cfg WireGuardConfig) (*device.De
 	if err != nil {
 		return nil, nil, err
 	}
+	// CreateNetTUN queues an initial EventUp. The temporary device is brought
+	// up explicitly below. Consume that synthetic event before the asynchronous
+	// event reader starts, or it can reopen the socket after a rapid Down().
+	select {
+	case <-netTun.Events():
+	default:
+	}
 	bind := NewWarpBind(conn.NewDefaultBind(), cfg.Reserved, cfg.awgOptions())
 	dev := device.NewDevice(netTun, bind, device.NewLogger(device.LogLevelSilent, ""))
 	if err := dev.IpcSet(uapi); err != nil {
-		go dev.Close()
+		dev.Close()
 		return nil, nil, err
 	}
 	if err := dev.Up(); err != nil {
-		go dev.Close()
+		dev.Close()
 		return nil, nil, err
 	}
 	return dev, tnet, nil
@@ -942,6 +940,20 @@ func newNetstackUDPBind(tnet *netstack.Net, target netip.AddrPort) *netstackUDPB
 	}
 }
 
+// wireguard-go stops the reader permanently on net.ErrClosed and on
+// non-temporary net.Errors. A connected UDP socket can instead report a
+// single lost datagram (for example an ICMP error). Use the device's own
+// bounded receive retry/backoff; never spin or reopen a closed bind here.
+type protonDatagramError struct{ cause error }
+
+func (e protonDatagramError) Error() string   { return e.cause.Error() }
+func (e protonDatagramError) Unwrap() error   { return e.cause }
+func (e protonDatagramError) Temporary() bool { return true }
+func (e protonDatagramError) Timeout() bool {
+	var n net.Error
+	return errors.As(e.cause, &n) && n.Timeout()
+}
+
 func (b *netstackUDPBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -964,10 +976,10 @@ func (b *netstackUDPBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) 
 		}
 		n, rerr := c.Read(packets[0])
 		if rerr != nil {
-			if b.closed.Load() {
+			if b.closed.Load() || errors.Is(rerr, net.ErrClosed) || errors.Is(rerr, io.EOF) {
 				return 0, net.ErrClosed
 			}
-			return 0, net.ErrClosed
+			return 0, protonDatagramError{rerr}
 		}
 		sizes[0] = n
 		eps[0] = fixedEp
@@ -1053,6 +1065,7 @@ func probeProtonThroughWarp(
 	warpNet *netstack.Net,
 	privKeyB64 string,
 	node ProtonServerNode,
+	target *connectivityTarget,
 ) (int64, error) {
 	port := node.Port
 	if port <= 0 {
@@ -1089,59 +1102,33 @@ func probeProtonThroughWarp(
 		return -1, fmt.Errorf("proton probe up: %w", err)
 	}
 
-	innerResolver := makeNetstackDNSResolver(innerNet)
-	tr := &http.Transport{
-		DialContext: func(c context.Context, network, address string) (net.Conn, error) {
-			host, port, err := net.SplitHostPort(address)
-			if err == nil && net.ParseIP(host) == nil {
-				rCtx, rCancel := context.WithTimeout(c, 4*time.Second)
-				ips, rerr := innerResolver.LookupHost(rCtx, host)
-				rCancel()
-				if rerr == nil && len(ips) > 0 {
-					chosen := ips[0]
-					for _, ipStr := range ips {
-						if p := net.ParseIP(ipStr); p != nil && p.To4() != nil {
-							chosen = p.To4().String()
-							break
-						}
-					}
-					return innerNet.DialContext(c, network, net.JoinHostPort(chosen, port))
+	if target != nil {
+		return target.probeInTunnel(ctx, innerNet, true)
+	}
+	// Even with URL tests off, require an authenticated WireGuard handshake.
+	// Persistent keepalive on Up initiates it without contacting any website.
+	const key = "last_handshake_time_sec="
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return -1, ctx.Err()
+		case <-ticker.C:
+			ipc, e := dev.IpcGet()
+			if e != nil {
+				return -1, e
+			}
+			for line := range strings.SplitSeq(ipc, "\n") {
+				if sec, ok := strings.CutPrefix(line, key); ok && sec != "" && sec != "0" {
+					return -1, nil
 				}
 			}
-			return innerNet.DialContext(c, network, address)
-		},
-		TLSClientConfig: &tls.Config{
-			ServerName:         "www.google.com",
-			InsecureSkipVerify: true,
-		},
-		DisableKeepAlives: true,
+		}
 	}
-	defer tr.CloseIdleConnections()
-	hc := &http.Client{Transport: tr}
-
-	req, err := http.NewRequestWithContext(ctx, "GET", "https://www.google.com/generate_204", nil)
-	if err != nil {
-		return -1, err
-	}
-	start := time.Now()
-	resp, err := hc.Do(req)
-	if err != nil {
-		return -1, fmt.Errorf("google 204 over proton failed: %w", err)
-	}
-	resp.Body.Close()
-	if resp.StatusCode != 204 {
-		return -1, fmt.Errorf("google 204 unexpected status %d", resp.StatusCode)
-	}
-	ms := time.Since(start).Milliseconds()
-	if ms < 1 {
-		ms = 1
-	}
-	return ms, nil
 }
 
-// PrepareChainWarpProton establishes Hop-1 WARP netstack, ensures a valid Proton guest
-// account & WireGuard certificate through WARP, verifies Hop-2 Proton connectivity with
-// https://www.google.com/generate_204, and holds Hop-1 WARP ready for AttachTunToProton.
+// PrepareChainWarpProton verifies hop 2 through WARP before attaching Android.
 func (e *VpnEngine) PrepareChainWarpProton(reqJSON string) string {
 	marshalResp := func(r ChainProtonResponse) string {
 		b, _ := json.Marshal(r)
@@ -1151,6 +1138,14 @@ func (e *VpnEngine) PrepareChainWarpProton(reqJSON string) string {
 	var req ChainProtonRequest
 	if err := json.Unmarshal([]byte(reqJSON), &req); err != nil {
 		return marshalResp(ChainProtonResponse{Error: "invalid request: " + err.Error()})
+	}
+	var target *connectivityTarget
+	if !req.SkipConnectivity {
+		var err error
+		target, err = parseConnectivityURL(req.ConnectivityURL)
+		if err != nil {
+			return marshalResp(ChainProtonResponse{Error: err.Error()})
+		}
 	}
 	if req.PingTimeoutMs <= 0 {
 		req.PingTimeoutMs = 7000
@@ -1165,11 +1160,7 @@ func (e *VpnEngine) PrepareChainWarpProton(reqJSON string) string {
 	e.connectCancel = rootCancel
 	e.connecting = true
 	e.mode = "chain_warp_proton"
-	if req.UseMasque {
-		e.phase = "链式第1跳：正在建立 WARP MASQUE 隧道…"
-	} else {
-		e.phase = "链式第1跳：正在建立 WARP WireGuard 隧道…"
-	}
+	e.phase = "WARP · 连接中"
 	e.lastError = ""
 	e.mu.Unlock()
 
@@ -1292,7 +1283,6 @@ func (e *VpnEngine) PrepareChainWarpProton(reqJSON string) string {
 		}
 	}
 
-	e.setPhase(myID, fmt.Sprintf("链式第1跳：验证 WARP (%s) 连通性…", hop1Endpoint))
 	probeCtx, probeCancel := context.WithTimeout(rootCtx, 5*time.Second)
 	probeConn, probeErr := tnet.DialContext(probeCtx, "tcp", "1.1.1.1:443")
 	probeCancel()
@@ -1317,11 +1307,12 @@ func (e *VpnEngine) PrepareChainWarpProton(reqJSON string) string {
 	needRegister := acc.UID == "" || acc.AccessToken == "" || acc.WGPrivateKeyBase64 == ""
 	needCert := acc.CertExpireAt <= now+3600
 	needServers := len(candidates) == 0
+	refreshLoads := req.refreshLoads(now)
 
-	if needRegister || needCert || needServers {
+	if needRegister || needCert || needServers || refreshLoads {
 		api := newProtonAPIClient(tnet.DialContext, makeNetstackDNSResolver(tnet))
 		if needRegister {
-			e.setPhase(myID, "正在通过 WARP 注册 Proton VPN 游客账号…")
+			e.setPhase(myID, "Proton · 游客注册")
 			newAcc, rerr := api.registerGuestAccount(rootCtx)
 			if rerr != nil {
 				cleanupPending(dev)
@@ -1329,10 +1320,8 @@ func (e *VpnEngine) PrepareChainWarpProton(reqJSON string) string {
 				return marshalResp(ChainProtonResponse{Error: rerr.Error()})
 			}
 			acc = *newAcc
-			copied := acc
-			updatedAcc = &copied
 		} else if needCert {
-			e.setPhase(myID, "正在续签 Proton VPN WireGuard 证书…")
+			e.setPhase(myID, "Proton · 证书续签")
 			if cerr := api.issueCertificate(rootCtx, &acc, ""); cerr != nil {
 				newAcc, rerr := api.registerGuestAccount(rootCtx)
 				if rerr != nil {
@@ -1342,20 +1331,33 @@ func (e *VpnEngine) PrepareChainWarpProton(reqJSON string) string {
 				}
 				acc = *newAcc
 			}
-			copied := acc
-			updatedAcc = &copied
 		}
 
-		if needServers {
-			e.setPhase(myID, "正在获取 Proton VPN 免费节点列表…")
-			svs, _, serr := api.fetchFreeServers(rootCtx, &acc)
-			if serr != nil {
+		if needServers || refreshLoads {
+			e.setPhase(myID, "Proton · 刷新中")
+			fetchCtx := rootCtx
+			var stop context.CancelFunc
+			if !needServers {
+				// A stale cache is still usable if the optional refresh is slow.
+				fetchCtx, stop = context.WithTimeout(rootCtx, 3*time.Second)
+			}
+			svs, _, serr := api.fetchFreeServers(fetchCtx, &acc)
+			if stop != nil {
+				stop()
+			}
+			if serr != nil && needServers {
 				cleanupPending(dev)
 				e.setFailed(myID, serr.Error())
 				return marshalResp(ChainProtonResponse{Error: serr.Error()})
 			}
-			updatedServers = svs
-			candidates = protonServersInRegion(svs, req.ExitCountry)
+			if serr == nil && len(svs) != 0 {
+				updatedServers = svs
+				candidates = protonServersInRegion(svs, req.ExitCountry)
+			}
+		}
+		// Fetching loads can itself rotate the access token.
+		if acc != req.Account {
+			updatedAcc = &acc
 		}
 	}
 
@@ -1369,11 +1371,21 @@ func (e *VpnEngine) PrepareChainWarpProton(reqJSON string) string {
 		return marshalResp(ChainProtonResponse{Error: msg})
 	}
 
-	// Cap trial candidates to 5 so connection remains fast
-	maxTry := len(candidates)
-	if maxTry > 5 {
-		maxTry = 5
+	var probe protonRegionProbe
+	if req.autoRegion() && len(candidates) > 1 {
+		e.setPhase(myID, "Proton · 测速中")
+		probe = newProtonRegionProbe(tnet, acc.WGPrivateKeyBase64)
 	}
+	trials := rankProtonTrials(rootCtx, req, candidates, probe)
+	if trials[0].regionRTTMs > 0 {
+		// Allow the peer's per-key handshake interval to elapse before the
+		// real connection, including on very short local routes.
+		select {
+		case <-rootCtx.Done():
+		case <-time.After(device.HandshakeInitationRate + 5*time.Millisecond):
+		}
+	}
+	maxTry := min(5, len(trials))
 
 	var lastErr string
 	for idx := 0; idx < maxTry; idx++ {
@@ -1381,12 +1393,13 @@ func (e *VpnEngine) PrepareChainWarpProton(reqJSON string) string {
 			cleanupPending(dev)
 			return marshalResp(ChainProtonResponse{Error: "连接已取消", TriedCount: idx})
 		}
-		cand := candidates[idx]
+		trial := trials[idx]
+		cand := trial.node
 		label := fmt.Sprintf("%s (%s)", cand.Name, cand.ExitCountry)
-		e.setPhase(myID, fmt.Sprintf("链式第2跳 [%d/%d]：连接 Proton %s 并测试连通性…", idx+1, maxTry, label))
+		e.setPhase(myID, fmt.Sprintf("Proton %s · %d/%d", label, idx+1, maxTry))
 
 		pCtx, pCancel := context.WithTimeout(rootCtx, time.Duration(req.PingTimeoutMs)*time.Millisecond)
-		rttMs, perr := probeProtonThroughWarp(pCtx, tnet, acc.WGPrivateKeyBase64, cand)
+		rttMs, perr := probeProtonThroughWarp(pCtx, tnet, acc.WGPrivateKeyBase64, cand, target)
 		pCancel()
 		if perr != nil {
 			lastErr = fmt.Sprintf("%s: %v", label, perr)
@@ -1409,7 +1422,10 @@ func (e *VpnEngine) PrepareChainWarpProton(reqJSON string) string {
 		e.endpoint = hop1Endpoint
 		e.exitNode = fmt.Sprintf("Proton %s (%s)", cand.Name, cand.EntryIP)
 		e.assignedIP = protonTunnelIPv4
-		e.phase = fmt.Sprintf("Proton %s 连通 (%dms)，正在绑定系统隧道…", cand.Name, rttMs)
+		e.phase = "Proton " + cand.Name
+		if rttMs > 0 {
+			e.phase += fmt.Sprintf(" · %d ms", rttMs)
+		}
 		e.mu.Unlock()
 		rootCancel()
 
@@ -1417,8 +1433,9 @@ func (e *VpnEngine) PrepareChainWarpProton(reqJSON string) string {
 		return marshalResp(ChainProtonResponse{
 			OK:             true,
 			AssignedIP:     protonTunnelIPv4,
-			SelectedIndex:  idx,
+			SelectedIndex:  trial.sourceIndex,
 			SelectedServer: &win,
+			RegionRTTMs:    trial.regionRTTMs,
 			Google204Ms:    rttMs,
 			TriedCount:     idx + 1,
 			UpdatedAccount: updatedAcc,
@@ -1429,7 +1446,10 @@ func (e *VpnEngine) PrepareChainWarpProton(reqJSON string) string {
 	cleanupPending(dev)
 	msg := fmt.Sprintf("Proton 连接失败：%d 个节点不可用（%s）", maxTry, lastErr)
 	e.setFailed(myID, msg)
-	return marshalResp(ChainProtonResponse{Error: msg, TriedCount: maxTry})
+	return marshalResp(ChainProtonResponse{
+		Error: msg, TriedCount: maxTry,
+		UpdatedAccount: updatedAcc, UpdatedServers: updatedServers,
+	})
 }
 
 // AttachTunToProton starts Hop-2 Proton WireGuard directly on the Android VpnService
@@ -1514,28 +1534,18 @@ func (e *VpnEngine) AttachTunToProton(tunFd int, reqJSON string) error {
 
 var warpWebProxyMu sync.Mutex
 var warpWebProxyListener net.Listener
-var warpWebProxyTempDev *device.Device
-var warpWebProxyReusedPrimary bool
+var warpWebProxyRoute *warpRequestRoute
 
 func StopWarpWebProxy() {
 	warpWebProxyMu.Lock()
 	ln := warpWebProxyListener
-	dev := warpWebProxyTempDev
-	reused := warpWebProxyReusedPrimary
-	warpWebProxyListener = nil
-	warpWebProxyTempDev = nil
-	warpWebProxyReusedPrimary = false
+	route := warpWebProxyRoute
+	warpWebProxyListener, warpWebProxyRoute = nil, nil
 	warpWebProxyMu.Unlock()
-
 	if ln != nil {
 		_ = ln.Close()
 	}
-	if dev != nil {
-		go dev.Close()
-		if reused {
-			globalEngine.nudgeWireGuardKeepalive()
-		}
-	}
+	route.close()
 }
 
 func StartWarpWebProxy(reqJSON string) string {
@@ -1547,47 +1557,21 @@ func StartWarpWebProxy(reqJSON string) string {
 		return string(b)
 	}
 
-	var tnet *netstack.Net
-	var tempDev *device.Device
-	routeDesc := "当前 WARP"
-
-	if activeNet, activeEp := globalEngine.getActiveWarpNet(); activeNet != nil {
-		tnet = activeNet
-		routeDesc = "当前 WARP (" + activeEp + ")"
-	} else if req.UseWarp && req.WarpConfig != nil && req.WarpConfig.PrivateKey != "" && req.WarpConfig.Endpoint != "" {
-		cfg := *req.WarpConfig
-		if cfg.MTU <= 0 || cfg.MTU > 1280 {
-			cfg.MTU = 1280
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		dev, netObj, err := startTempWarpNetstack(ctx, cfg)
-		cancel()
-		if err != nil {
-			b, _ := json.Marshal(WarpWebProxyResponse{OK: false, Error: "启动 WARP 代理失败: " + err.Error()})
-			return string(b)
-		}
-		tempDev = dev
-		tnet = netObj
-		routeDesc = "WARP (" + cfg.Endpoint + ")"
-	} else {
-		b, _ := json.Marshal(WarpWebProxyResponse{OK: false, Error: "缺少可用 WARP 配置"})
+	route, err := globalEngine.warpForRequest(context.Background(), nil, req.PreferActiveTunnel, req.WarpConfig)
+	if err != nil {
+		b, _ := json.Marshal(WarpWebProxyResponse{Error: err.Error()})
 		return string(b)
 	}
-
+	tnet, routeDesc := route.net, route.label()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		if tempDev != nil {
-			go tempDev.Close()
-		}
-		b, _ := json.Marshal(WarpWebProxyResponse{OK: false, Error: "绑定本地代理端口失败: " + err.Error()})
+		route.close()
+		b, _ := json.Marshal(WarpWebProxyResponse{Error: "绑定本地代理端口失败: " + err.Error()})
 		return string(b)
 	}
 	port := ln.Addr().(*net.TCPAddr).Port
-
 	warpWebProxyMu.Lock()
-	warpWebProxyListener = ln
-	warpWebProxyTempDev = tempDev
-	warpWebProxyReusedPrimary = req.ReusedPrimaryKey && tempDev != nil
+	warpWebProxyListener, warpWebProxyRoute = ln, route
 	warpWebProxyMu.Unlock()
 
 	resolver := makeNetstackDNSResolver(tnet)

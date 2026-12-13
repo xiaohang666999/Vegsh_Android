@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/ecdsa"
@@ -78,8 +77,9 @@ type MasqueRegisterResponse struct {
 }
 
 type MasqueProbeRequest struct {
-	MasqueConfig MasqueConfig `json:"masqueConfig"`
-	TimeoutMs    int          `json:"timeoutMs"`
+	ConnectivityURL string       `json:"connectivityUrl"`
+	MasqueConfig    MasqueConfig `json:"masqueConfig"`
+	TimeoutMs       int          `json:"timeoutMs"`
 }
 
 type MasqueProbeResponse struct {
@@ -98,6 +98,7 @@ type masqueSession struct {
 	quicTr      *quic.Transport
 	udpConn     *net.UDPConn
 	h2Transport *http2.Transport
+	h2Cancel    context.CancelFunc
 	transport   string // "H3/QUIC" or "H2/TCP"
 
 	netTun     tun.Device
@@ -111,6 +112,9 @@ func (s *masqueSession) Close() {
 	}
 	s.closeOnce.Do(func() {
 		s.bridgeStop.Store(true)
+		if s.h2Cancel != nil {
+			s.h2Cancel()
+		}
 		if s.netTun != nil {
 			_ = s.netTun.Close()
 		}
@@ -586,8 +590,24 @@ func dialMasqueHTTP2(
 		"pq-enabled":       []string{"false"},
 	}
 
-	ipConn, rsp, err := connectip.DialH2(ctx, h2Client, template, headers)
+	// CONNECT-IP keeps the HTTP/2 request body open for the entire tunnel.
+	// Propagate dial cancellation only until CONNECT succeeds. Thereafter
+	// the stream belongs to the session, not to the short dial deadline.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	streamCtx, closeStream := context.WithCancel(context.WithoutCancel(ctx))
+	releaseDial := context.AfterFunc(ctx, closeStream)
+	ipConn, rsp, err := connectip.DialH2(streamCtx, h2Client, template, headers)
+	releaseDial()
+	if err == nil {
+		err = ctx.Err()
+	}
 	if err != nil {
+		closeStream()
+		if ipConn != nil {
+			_ = ipConn.Close()
+		}
 		h2Tr.CloseIdleConnections()
 		if strings.Contains(err.Error(), "tls: access denied") {
 			return nil, errors.New("MASQUE 凭据被拒绝 (tls: access denied)，请重新注册 MASQUE 设备")
@@ -595,6 +615,7 @@ func dialMasqueHTTP2(
 		return nil, fmt.Errorf("MASQUE HTTP/2 连接失败: %w", err)
 	}
 	if rsp != nil && rsp.StatusCode != http.StatusOK {
+		closeStream()
 		_ = ipConn.Close()
 		h2Tr.CloseIdleConnections()
 		return nil, fmt.Errorf("MASQUE HTTP/2 返回异常状态 %d", rsp.StatusCode)
@@ -602,6 +623,7 @@ func dialMasqueHTTP2(
 	return &masqueSession{
 		ipConn:      ipConn,
 		h2Transport: h2Tr,
+		h2Cancel:    closeStream,
 		transport:   "H2/TCP",
 	}, nil
 }
@@ -673,7 +695,7 @@ func dialMasqueSession(ctx context.Context, cfg MasqueConfig) (*masqueSession, e
 }
 
 // startMasqueNetstack connects a MASQUE session and bridges it to a userspace
-// gVisor netstack.Net so Google 204 probes and Chain modes (MASQUE->VPNGate /
+// gVisor netstack.Net so connectivity probes and Chain modes (MASQUE->VPNGate /
 // MASQUE->Proton) can dial arbitrary TCP/UDP through MASQUE seamlessly.
 func startMasqueNetstack(ctx context.Context, cfg MasqueConfig) (*masqueSession, *netstack.Net, error) {
 	sess, err := dialMasqueSession(ctx, cfg)
@@ -760,12 +782,17 @@ func startMasqueNetstack(ctx context.Context, cfg MasqueConfig) (*masqueSession,
 }
 
 // ProbeMasqueGoogle204 establishes a temporary MASQUE tunnel to the endpoint,
-// tests HTTPS GET https://www.google.com/generate_204 inside the tunnel, and
+// checks the configured URL inside the tunnel, and
 // synchronously closes the temporary session before returning.
 func ProbeMasqueGoogle204(reqJSON string) string {
 	var req MasqueProbeRequest
 	if err := json.Unmarshal([]byte(reqJSON), &req); err != nil {
 		b, _ := json.Marshal(MasqueProbeResponse{OK: false, RttMs: -1, Error: "invalid probe request: " + err.Error()})
+		return string(b)
+	}
+	target, err := parseConnectivityURL(req.ConnectivityURL)
+	if err != nil {
+		b, _ := json.Marshal(MasqueProbeResponse{RttMs: -1, Error: err.Error()})
 		return string(b)
 	}
 	// Backwards-compatible fallback: also accept flat top-level MasqueConfig fields
@@ -805,55 +832,10 @@ func ProbeMasqueGoogle204(reqJSON string) string {
 	}
 	defer sess.Close()
 
-	resolver := makeNetstackDNSResolver(tnet)
-	targetIP := resolveGstaticIPv4(ctx, resolver)
-
-	start := time.Now()
-	rawConn, err := tnet.DialContext(ctx, "tcp", net.JoinHostPort(targetIP, "443"))
+	rttMs, err := target.probeInTunnel(ctx, tnet, false)
 	if err != nil {
-		b, _ := json.Marshal(MasqueProbeResponse{OK: false, RttMs: -1, Transport: sess.transport, Error: "无法连接 Google: " + err.Error()})
+		b, _ := json.Marshal(MasqueProbeResponse{RttMs: -1, Transport: sess.transport, Error: err.Error()})
 		return string(b)
-	}
-	defer rawConn.Close()
-
-	if dl, ok := ctx.Deadline(); ok {
-		_ = rawConn.SetDeadline(dl)
-	} else {
-		_ = rawConn.SetDeadline(time.Now().Add(4 * time.Second))
-	}
-
-	tlsConn := tls.Client(rawConn, &tls.Config{
-		ServerName:         "www.google.com",
-		InsecureSkipVerify: true,
-		MinVersion:         tls.VersionTLS12,
-	})
-	if err := tlsConn.HandshakeContext(ctx); err != nil {
-		b, _ := json.Marshal(MasqueProbeResponse{OK: false, RttMs: -1, Transport: sess.transport, Error: "Google TLS 握手失败: " + err.Error()})
-		return string(b)
-	}
-	defer tlsConn.Close()
-
-	reqStr := "GET /generate_204 HTTP/1.1\r\nHost: www.google.com\r\nUser-Agent: Mozilla/5.0\r\nConnection: close\r\n\r\n"
-	if _, err := tlsConn.Write([]byte(reqStr)); err != nil {
-		b, _ := json.Marshal(MasqueProbeResponse{OK: false, RttMs: -1, Transport: sess.transport, Error: "发送 Google 请求失败: " + err.Error()})
-		return string(b)
-	}
-
-	br := bufio.NewReader(tlsConn)
-	statusLine, err := br.ReadString('\n')
-	if err != nil {
-		b, _ := json.Marshal(MasqueProbeResponse{OK: false, RttMs: -1, Transport: sess.transport, Error: "读取 Google 响应失败: " + err.Error()})
-		return string(b)
-	}
-	statusLine = strings.TrimSpace(statusLine)
-	if !strings.Contains(statusLine, "204") && !strings.Contains(statusLine, "200") {
-		b, _ := json.Marshal(MasqueProbeResponse{OK: false, RttMs: -1, Transport: sess.transport, Error: "Google 返回异常状态: " + statusLine})
-		return string(b)
-	}
-
-	rttMs := time.Since(start).Milliseconds()
-	if rttMs <= 0 {
-		rttMs = 1
 	}
 	b, _ := json.Marshal(MasqueProbeResponse{
 		OK:        true,

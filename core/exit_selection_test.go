@@ -77,7 +77,7 @@ func TestStoppingTunnelDoesNotAbortStartupRefresh(t *testing.T) {
 	if ctx.Err() != nil {
 		t.Fatal("tunnel cleanup aborted the startup refresh")
 	}
-	CancelWarpScan()
+	CancelWarpScan(0)
 	if ctx.Err() == nil {
 		t.Fatal("explicit scan cancellation did not stop the refresh")
 	}

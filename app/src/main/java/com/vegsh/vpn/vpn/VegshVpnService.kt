@@ -9,6 +9,7 @@ import android.content.pm.ServiceInfo
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import com.vegsh.vpn.R
 import com.vegsh.vpn.core.NativeVpnCore
@@ -43,10 +44,15 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.yield
 import java.util.concurrent.atomic.AtomicLong
 
 class VegshVpnService : VpnService() {
@@ -149,8 +155,12 @@ class VegshVpnService : VpnService() {
                 if (WarpScanCoordinator.state.value.isScanning || store.getWarpNodes().isEmpty()) {
                     updateConnecting(epoch, "等待可用的 WARP 节点…")
                 }
-                WarpScanCoordinator.takeForConnection(store, warpRepo, requireFresh)
-            } else null
+                WarpScanCoordinator.takeForConnection(store, warpRepo, requireFresh, serviceRequest = true)
+            } else {
+                // MASQUE and direct VPNGate do not need a new WireGuard peer.
+                WarpScanCoordinator.stopForConnection(store)
+                null
+            }
             if (!isCurrentEpoch(epoch)) return
             when (mode) {
                 ProxyMode.WARP_DIRECT -> startWarpDirect(epoch, fresh)
@@ -192,7 +202,7 @@ class VegshVpnService : VpnService() {
         val manual = if (store.isAutoLowestWarp()) null else store.getManualWarpNode()
         val orderedCandidates = warpCandidates(store.getWarpNodes(), manual, fresh, direct)
 
-        if (!store.isGoogleConnectivityCheckEnabled()) {
+        if (!store.isConnectivityCheckEnabled()) {
             val chosen = orderedCandidates.first()
             return VerifiedWarpSelection(
                 account = account,
@@ -228,6 +238,7 @@ class VegshVpnService : VpnService() {
                 NativeVpnCore.probeWarpGoogle204Parsed(
                     WarpGoogleProbeRequest(
                         warpConfig = probeCfg,
+                        connectivityUrl = store.getConnectivityUrl(),
                         timeoutMs = 5000
                     )
                 )
@@ -243,11 +254,11 @@ class VegshVpnService : VpnService() {
                 )
             }
 
-            lastError = probeResp.error.ifBlank { "Google 204 探测超时" }
+            lastError = probeResp.error.ifBlank { "连通性测试超时" }
             if (index + 1 < orderedCandidates.size) {
                 updateConnecting(
                     epoch,
-                    "$protoName ${ep.address} 无法连通 Google，正在自动切换下一个节点 (${index + 2}/${orderedCandidates.size})…"
+                    "$protoName ${ep.address} 连通性测试失败，正在自动切换下一个节点 (${index + 2}/${orderedCandidates.size})…"
                 )
             }
         }
@@ -319,7 +330,7 @@ class VegshVpnService : VpnService() {
 
         var candidates = buildCandidates(account)
 
-        if (!store.isGoogleConnectivityCheckEnabled()) {
+        if (!store.isConnectivityCheckEnabled()) {
             val first = candidates.first()
             return VerifiedMasqueSelection(
                 account = account,
@@ -339,13 +350,14 @@ class VegshVpnService : VpnService() {
             val protoTag = if (cand.useHttp2) "H2/TCP" else "H3/QUIC"
             updateConnecting(
                 epoch,
-                "正在连接 MASQUE 节点 ${index + 1}/${candidates.size} (${cand.endpoint} · $protoTag) 并测试 Google 连通性…"
+                "正在连接 MASQUE 节点 ${index + 1}/${candidates.size} (${cand.endpoint} · $protoTag) 并测试连通性…"
             )
             val cfg = buildCfg(account, cand)
             val probeResp = withContext(Dispatchers.IO) {
                 NativeVpnCore.probeMasqueGoogle204Parsed(
                     MasqueProbeRequest(
                         masqueConfig = cfg,
+                        connectivityUrl = store.getConnectivityUrl(),
                         timeoutMs = 8500
                     )
                 )
@@ -364,7 +376,7 @@ class VegshVpnService : VpnService() {
                 )
             }
 
-            lastError = probeResp.error.ifBlank { "MASQUE Google 204 探测超时" }
+            lastError = probeResp.error.ifBlank { "MASQUE 连通性测试超时" }
             if (!retriedAuth && lastError.contains("access denied", ignoreCase = true)) {
                 retriedAuth = true
                 updateConnecting(epoch, "MASQUE 凭据已失效，正在自动重新注册…")
@@ -380,7 +392,7 @@ class VegshVpnService : VpnService() {
         }
 
         throw IllegalStateException(
-            "已依次尝试 ${candidates.size} 个 MASQUE 端点均无法连通 Google（$lastError）"
+            "已依次尝试 ${candidates.size} 个 MASQUE 端点均未通过连通性测试（$lastError）"
         )
     }
 
@@ -392,7 +404,7 @@ class VegshVpnService : VpnService() {
         updateConnecting(
             epoch,
             if (selection.googleRttMs > 0) {
-                "Google 连通性验证通过 (${selection.googleRttMs}ms)，正在建立 MASQUE 隧道 (${cfg.endpoint})…"
+                "连通性测试通过 (${selection.googleRttMs}ms)，正在建立 MASQUE 隧道 (${cfg.endpoint})…"
             } else {
                 "正在建立 MASQUE 隧道 (${cfg.endpoint})…"
             }
@@ -425,7 +437,7 @@ class VegshVpnService : VpnService() {
 
         val statusOverride = when {
             selection.googleRttMs > 0 ->
-                "已连接 · MASQUE ($transport) · Google ${selection.googleRttMs}ms"
+                "已连接 · MASQUE ($transport) · 延迟 ${selection.googleRttMs}ms"
             else ->
                 "已连接 · MASQUE ($transport)"
         }
@@ -458,7 +470,7 @@ class VegshVpnService : VpnService() {
         updateConnecting(
             epoch,
             if (selection.googleRttMs > 0) {
-                "Google 连通性验证通过 (${selection.googleRttMs}ms)，正在建立 $protoLabel 隧道 (${endpoint.address})…"
+                "连通性测试通过 (${selection.googleRttMs}ms)，正在建立 $protoLabel 隧道 (${endpoint.address})…"
             } else {
                 "正在建立 $protoLabel 隧道 (${endpoint.address})…"
             }
@@ -505,9 +517,9 @@ class VegshVpnService : VpnService() {
 
         val statusOverride = when {
             selection.googleRttMs > 0 && selection.triedCount > 1 ->
-                "已连接 · $protoLabel · Google ${selection.googleRttMs}ms (自动切换至第 ${selection.triedCount} 个节点)"
+                "已连接 · $protoLabel · 延迟 ${selection.googleRttMs}ms (自动切换至第 ${selection.triedCount} 个节点)"
             selection.googleRttMs > 0 ->
-                "已连接 · $protoLabel · Google ${selection.googleRttMs}ms"
+                "已连接 · $protoLabel · 延迟 ${selection.googleRttMs}ms"
             else ->
                 "已连接 · $protoLabel"
         }
@@ -568,7 +580,7 @@ class VegshVpnService : VpnService() {
         val firstTitle = firstNode.ispLabel.ifBlank { firstNode.countryLong }
         updateConnecting(
             epoch,
-            "链式第1跳：连接 WARP $hop1ProtoLabel ($hop1Endpoint) → 第2跳：$firstTitle (共 ${candidateNodes.size} 个候选节点，自动 204 切换)…"
+            "链式第1跳：连接 WARP $hop1ProtoLabel ($hop1Endpoint) → 第2跳：$firstTitle (共 ${candidateNodes.size} 个候选节点，失败时自动切换)…"
         )
 
         val wgCfg = if (useMasque) {
@@ -606,19 +618,12 @@ class VegshVpnService : VpnService() {
                     ovpnDecoded = n.ovpnDecoded
                 )
             },
+            connectivityUrl = store.getConnectivityUrl(),
+            skipConnectivity = !store.isConnectivityCheckEnabled(),
             pingTimeoutMs = 5000
         )
 
-        // Poll native kernel phase live so user watches Hop-1 -> Hop-2 -> Google 204 -> auto-failover
-        val phasePoller = serviceScope.launch {
-            while (isActive && isCurrentEpoch(epoch)) {
-                delay(300)
-                val phase = NativeVpnCore.getStatsParsed().phase
-                if (phase.isNotBlank() && isCurrentEpoch(epoch)) {
-                    updateConnecting(epoch, phase)
-                }
-            }
-        }
+        val phasePoller = pollConnectingPhase(epoch)
 
         val chainResp = try {
             NativeVpnCore.prepareChainWarpVpnGateAutoParsed(chainReq)
@@ -637,11 +642,11 @@ class VegshVpnService : VpnService() {
         }
 
         val winIndex = chainResp.selectedIndex.coerceIn(0, candidateNodes.lastIndex)
-        val winningNode = candidateNodes[winIndex].copy(
-            google204Ms = chainResp.google204Ms,
-            google204Tested = true
-        )
-        // Persist winning node & its verified Google 204 latency
+        // A handshake with checks disabled must not rewrite a measured latency.
+        val winner = candidateNodes[winIndex]
+        val winningNode = if (chainResp.google204Ms > 0) {
+            winner.copy(google204Ms = chainResp.google204Ms, google204Tested = true)
+        } else winner
         store.setSelectedVpnGateNode(winningNode)
         if (cachedNodes.isNotEmpty()) {
             val updated = sortVpnGateNodes(
@@ -655,7 +660,8 @@ class VegshVpnService : VpnService() {
         val assignedIp = chainResp.assignedIp
         updateConnecting(
             epoch,
-            "连通性测试通过 (${chainResp.google204Ms}ms)，正在绑定系统 VPN 接口…"
+            if (chainResp.google204Ms > 0) "连通性测试通过 (${chainResp.google204Ms}ms)，正在绑定系统 VPN 接口…"
+            else "正在绑定系统 VPN 接口…"
         )
 
         val builder = buildBaseVpnBuilder(
@@ -691,10 +697,10 @@ class VegshVpnService : VpnService() {
                 append(" · ").append(chainResp.google204Ms).append("ms")
             }
         }
-        val statusOverride = if (chainResp.triedCount > 1) {
-            "已连接 · ${chainResp.google204Ms}ms (自动切换至第 ${chainResp.triedCount} 个节点)"
-        } else {
-            "已连接 · $hop1ProtoLabel → OpenVPN (${chainResp.google204Ms}ms)"
+        val statusOverride = buildString {
+            append("已连接 · $hop1ProtoLabel → OpenVPN")
+            if (chainResp.google204Ms > 0) append(" (${chainResp.google204Ms}ms)")
+            if (chainResp.triedCount > 1) append(" (自动切换至第 ${chainResp.triedCount} 个节点)")
         }
         onTunnelConnected(
             epoch = epoch,
@@ -725,18 +731,17 @@ class VegshVpnService : VpnService() {
         val hop1ProtoLabel = protocol.label
 
         val protonAccount = store.getProtonAccount() ?: ProtonGuestAccount()
-        val selectedServer = store.getSelectedProtonServer()
-        val country = store.getProtonExitCountry()
+        val country = store.getProtonExitCountry().trim().uppercase()
+        val selectedServer = store.getSelectedProtonServer()?.takeIf {
+            country.isEmpty() || it.countryCode == country
+        }
         val candidates = protonCandidates(store.getCachedProtonServers(), selectedServer, country)
         val firstLabel = when {
-            country.isNotBlank() -> ProtonRepository.countryDisplayName(country)
             selectedServer != null -> selectedServer.name
+            country.isNotBlank() -> ProtonRepository.countryDisplayName(country)
             else -> "自动选择"
         }
-        updateConnecting(
-            epoch,
-            "链式第1跳：连接 WARP $hop1ProtoLabel ($hop1Endpoint) → 第2跳：Proton VPN ($firstLabel)…"
-        )
+        updateConnecting(epoch, "WARP → Proton · $firstLabel")
 
         val wgCfg = if (useMasque) {
             WireGuardNativeConfig("", "", "", "172.16.0.2", "", listOf(0, 0, 0), 1240)
@@ -765,18 +770,14 @@ class VegshVpnService : VpnService() {
             account = protonAccount,
             candidates = candidates,
             exitCountry = country,
+            serverPinned = selectedServer != null,
+            serversFetchedAt = store.getProtonServersFetchedAt(),
+            connectivityUrl = store.getConnectivityUrl(),
+            skipConnectivity = !store.isConnectivityCheckEnabled(),
             pingTimeoutMs = 7000
         )
 
-        val phasePoller = serviceScope.launch {
-            while (isActive && isCurrentEpoch(epoch)) {
-                delay(300)
-                val phase = NativeVpnCore.getStatsParsed().phase
-                if (phase.isNotBlank() && isCurrentEpoch(epoch)) {
-                    updateConnecting(epoch, phase)
-                }
-            }
-        }
+        val phasePoller = pollConnectingPhase(epoch)
 
         val chainResp = try {
             NativeVpnCore.prepareChainWarpProtonParsed(chainReq)
@@ -813,10 +814,8 @@ class VegshVpnService : VpnService() {
         if (selectedServer != null) store.setSelectedProtonServer(winningNode)
 
         val assignedIp = chainResp.assignedIp.ifBlank { "10.2.0.2" }
-        updateConnecting(
-            epoch,
-            "Proton ${winningNode.name} 连通 (${chainResp.google204Ms}ms)，正在绑定系统 VPN 接口…"
-        )
+        val latency = if (chainResp.google204Ms > 0) " · 延迟 ${chainResp.google204Ms} ms" else ""
+        updateConnecting(epoch, "Proton ${winningNode.name}$latency")
 
         val builder = buildBaseVpnBuilder(
             sessionName = "Vegsh Proton (${winningNode.name})",
@@ -858,15 +857,12 @@ class VegshVpnService : VpnService() {
             if (winningNode.city.isNotBlank()) {
                 append(" ").append(winningNode.city)
             }
-            if (chainResp.google204Ms > 0) {
-                append(" · ").append(chainResp.google204Ms).append("ms")
+            if (chainResp.regionRttMs > 0) {
+                append(" · 地区延迟 ").append(chainResp.regionRttMs).append(" ms")
             }
+            append(" · 负载 ").append(winningNode.load).append('%')
         }
-        val statusOverride = if (chainResp.triedCount > 1) {
-            "已连接 · ${chainResp.google204Ms}ms (自动切换至第 ${chainResp.triedCount} 个 Proton 节点)"
-        } else {
-            "已连接 · $hop1ProtoLabel → Proton VPN (${chainResp.google204Ms}ms)"
-        }
+        val statusOverride = "已连接 · $hop1ProtoLabel → Proton VPN$latency"
         onTunnelConnected(
             epoch = epoch,
             mode = ProxyMode.CHAIN_WARP_PROTON,
@@ -884,15 +880,7 @@ class VegshVpnService : VpnService() {
 
         updateConnecting(epoch, "正在直连 VPNGate (${vgNode.displayEndpoint})…")
 
-        val phasePoller = serviceScope.launch {
-            while (isActive && isCurrentEpoch(epoch)) {
-                delay(350)
-                val phase = NativeVpnCore.getStatsParsed().phase
-                if (phase.isNotBlank() && isCurrentEpoch(epoch)) {
-                    updateConnecting(epoch, phase)
-                }
-            }
-        }
+        val phasePoller = pollConnectingPhase(epoch)
 
         val watchdog = serviceScope.launch {
             delay(22_000L)
@@ -1092,25 +1080,44 @@ class VegshVpnService : VpnService() {
     private fun startHealthMonitor(epoch: Long, warpEndpoint: String, exitNode: String) {
         healthMonitorJob?.cancel()
         healthMonitorJob = serviceScope.launch {
-            var alertedForThisNode = false
-            val nodeDisplay = warpEndpoint.ifBlank { exitNode }.ifBlank { "当前节点" }
-            while (isActive && isCurrentEpoch(epoch)) {
-                delay(5000L)
-                if (!isCurrentEpoch(epoch)) break
-                val first = NativeVpnCore.pingActiveGoogle204Parsed(timeoutMs = 4500)
-                if (first.ok) {
-                    continue
-                }
-                if (!isCurrentEpoch(epoch) || alertedForThisNode) {
-                    continue
-                }
-                // Quick confirmation probe to avoid false positives from a single packet drop
-                delay(1000L)
-                if (!isCurrentEpoch(epoch)) break
-                val second = NativeVpnCore.pingActiveGoogle204Parsed(timeoutMs = 4000)
-                if (!second.ok && isCurrentEpoch(epoch) && !alertedForThisNode) {
-                    alertedForThisNode = true
-                    showNodeUnreachableAlert(nodeDisplay)
+            val node = warpEndpoint.ifBlank { exitNode }.ifBlank { "当前节点" }
+            var initialized = false
+            store.connectivityChanges().onEach {
+                // Unblock any old JNI read before collectLatest waits for it to finish.
+                if (initialized && isCurrentEpoch(epoch)) NativeVpnCore.cancelActivePing()
+            }.collectLatest settings@{ url ->
+                if (!isCurrentEpoch(epoch)) return@settings
+                var checkNow = initialized
+                initialized = true
+                cancelHealthAlertNotification()
+                if (url == null) return@settings
+                var alerted = false
+                fun stillCurrent() = isCurrentEpoch(epoch) && store.activeConnectivityUrl() == url
+                VpnRuntimeState.uiInForeground.collectLatest { foreground ->
+                    while (currentCoroutineContext().isActive && stillCurrent()) {
+                        // Applying a new URL takes effect on this tunnel without reconnecting.
+                        if (checkNow) yield() else delay(if (foreground) 5_000L else 30_000L)
+                        checkNow = false
+                        currentCoroutineContext().ensureActive()
+                        if (!stillCurrent()) break
+                        val first = NativeVpnCore.pingActiveConnectivityParsed(url, 4500)
+                        currentCoroutineContext().ensureActive()
+                        if (!stillCurrent()) break
+                        if (first.ok) {
+                            if (alerted) cancelHealthAlertNotification()
+                            alerted = false
+                            continue
+                        }
+                        if (alerted) continue
+                        delay(1000L)
+                        if (!stillCurrent()) break
+                        val second = NativeVpnCore.pingActiveConnectivityParsed(url, 4000)
+                        currentCoroutineContext().ensureActive()
+                        if (!second.ok && stillCurrent()) {
+                            alerted = true
+                            showNodeUnreachableAlert(node)
+                        }
+                    }
                 }
             }
         }
@@ -1137,11 +1144,12 @@ class VegshVpnService : VpnService() {
         if (!isCurrentEpoch(epoch)) return
 
         try {
+            WarpScanCoordinator.stopForConnection(store)
+            if (!isCurrentEpoch(epoch)) return
             val scanRes = warpRepo.scanEndpoints(
                 fullScan = false,
                 scope = store.getWarpScanScope(),
                 persistResult = true,
-                verifyGoogle = true,
                 onProgress = { p ->
                     if (isCurrentEpoch(epoch) && p.found > 0) {
                         updateConnecting(epoch, "正在刷新 WARP 节点… 已发现 ${p.found} 个")
@@ -1178,53 +1186,56 @@ class VegshVpnService : VpnService() {
         }
     }
 
+    private fun pollConnectingPhase(epoch: Long): Job = serviceScope.launch {
+        var previous = ""
+        while (isActive && isCurrentEpoch(epoch)) {
+            delay(if (VpnRuntimeState.isUiInForeground) 300L else 1500L)
+            if (!isCurrentEpoch(epoch)) break
+            val phase = NativeVpnCore.getStatsParsed(includeTraffic = false).phase
+            if (isActive && phase.isNotBlank() && phase != previous) {
+                previous = phase
+                updateConnecting(epoch, phase)
+            }
+        }
+    }
+
     private fun startStatsPolling(epoch: Long) {
         statsJob?.cancel()
         statsJob = serviceScope.launch {
-            var lastRx = 0L
-            var lastTx = 0L
-            var bgTick = 0
-            while (isActive && isCurrentEpoch(epoch)) {
-                val fg = VpnRuntimeState.isUiInForeground
-                if (fg) {
-                    delay(1000)
-                    bgTick = 0
-                } else {
-                    // When app is in background, avoid waking JNI/WireGuard IpcGet every second.
-                    // Check liveness only once every 10s so background CPU stays near 0%.
-                    delay(2000)
-                    bgTick++
-                    if (bgTick < 5 && !VpnRuntimeState.isUiInForeground) {
-                        continue
+            // Only the home tab shows counters. Leaving it cancels the 1s timer;
+            // the lightweight liveness check does not read WireGuard configuration.
+            VpnRuntimeState.trafficVisible.collectLatest { visible ->
+                var lastAt = 0L
+                var lastRx = 0L
+                var lastTx = 0L
+                while (currentCoroutineContext().isActive && isCurrentEpoch(epoch)) {
+                    if (!visible) delay(10_000L) else if (lastAt != 0L) delay(1_000L)
+                    if (!isCurrentEpoch(epoch)) break
+                    val st = NativeVpnCore.getStatsParsed(includeTraffic = visible)
+                    currentCoroutineContext().ensureActive()
+                    if (!isCurrentEpoch(epoch)) break
+                    if (!st.running) {
+                        if (st.lastError.isNotBlank()) fail(epoch, humanizeError(st.lastError))
+                        else forceStopAsync()
+                        break
                     }
-                    bgTick = 0
-                }
-                if (!isCurrentEpoch(epoch)) break
-                val st = NativeVpnCore.getStatsParsed()
-                if (!st.running) {
-                    if (isCurrentEpoch(epoch)) {
-                        if (st.lastError.isNotBlank()) {
-                            fail(epoch, humanizeError(st.lastError))
-                        } else {
-                            forceStopAsync()
-                        }
-                    }
-                    break
-                }
-                if (st.rxBytes != lastRx || st.txBytes != lastTx || VpnRuntimeState.isUiInForeground) {
-                    val rxDelta = (st.rxBytes - lastRx).coerceAtLeast(0L)
-                    val txDelta = (st.txBytes - lastTx).coerceAtLeast(0L)
+                    if (!visible) continue
+                    val now = SystemClock.elapsedRealtime()
+                    val elapsed = (now - lastAt).coerceAtLeast(1L)
+                    fun rate(delta: Long) = if (lastAt == 0L) 0L else delta.coerceAtLeast(0L) * 1000L / elapsed
+                    val rxSpeed = rate(st.rxBytes - lastRx)
+                    val txSpeed = rate(st.txBytes - lastTx)
+                    lastAt = now
                     lastRx = st.rxBytes
                     lastTx = st.txBytes
-                    if (isCurrentEpoch(epoch)) {
-                        VpnRuntimeState.update {
-                            it.copy(
-                                rxBytes = st.rxBytes,
-                                txBytes = st.txBytes,
-                                rxSpeedBps = rxDelta,
-                                txSpeedBps = txDelta
-                            )
-                        }
+                    VpnRuntimeState.update { current ->
+                        if (!isCurrentEpoch(epoch) || current.state != ConnectionState.CONNECTED ||
+                            (current.rxBytes == st.rxBytes && current.txBytes == st.txBytes &&
+                                current.rxSpeedBps == rxSpeed && current.txSpeedBps == txSpeed)
+                        ) current else current.copy(
+                            rxBytes = st.rxBytes, txBytes = st.txBytes,
+                            rxSpeedBps = rxSpeed, txSpeedBps = txSpeed
+                        )
                     }
                 }
             }
@@ -1357,7 +1368,7 @@ class VegshVpnService : VpnService() {
         val notif = NotificationCompat.Builder(this, CHANNEL_ALERT_ID)
             .setSmallIcon(R.drawable.ic_vpn_key)
             .setContentTitle("当前节点可能无法使用")
-            .setContentText("节点 $nodeDisplay 无法连通 Google 204")
+            .setContentText("节点 $nodeDisplay 连通性测试失败")
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)
             .setAutoCancel(true)
             .setContentIntent(openIntent)

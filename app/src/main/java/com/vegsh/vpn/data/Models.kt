@@ -57,7 +57,9 @@ data class WarpScanRequest(
     val verifyTimeoutMs: Int = 3800,
     val concurrency: Int = 32,
     val timeoutMs: Int = 1150,
-    val maxIps: Int = 0
+    val maxIps: Int = 0,
+    val scanId: Long = 0L,
+    val connectivityUrl: String = DEFAULT_CONNECTIVITY_URL
 )
 
 data class WarpScanProgress(
@@ -68,7 +70,8 @@ data class WarpScanProgress(
     val handshakeFound: Long = 0L,
     val googleFailed: Long = 0L,
     val phase: String = "",
-    val nodes: List<WarpEndpoint>? = emptyList()
+    val nodes: List<WarpEndpoint>? = emptyList(),
+    val revision: Long = 0L
 )
 
 data class WireGuardNativeConfig(
@@ -155,7 +158,9 @@ data class ChainConnectRequest(
     val useMasque: Boolean = false,
     val masqueConfig: MasqueNativeConfig? = null,
     val candidates: List<ChainVpnGateCandidate>,
-    val pingTimeoutMs: Int = 5000
+    val pingTimeoutMs: Int = 5000,
+    val connectivityUrl: String = DEFAULT_CONNECTIVITY_URL,
+    val skipConnectivity: Boolean = false
 )
 
 data class ChainConnectResponse(
@@ -181,11 +186,11 @@ data class VpnGateTestTarget(
 data class VpnGateTestRequest(
     val useWarp: Boolean = true,
     val preferActiveTunnel: Boolean = true,
-    val reusedPrimaryKey: Boolean = false,
     val warpConfig: WireGuardNativeConfig? = null,
     val nodes: List<VpnGateTestTarget> = emptyList(),
     val concurrency: Int = 20,
-    val timeoutMs: Int = 10000
+    val timeoutMs: Int = 10000,
+    val connectivityUrl: String = DEFAULT_CONNECTIVITY_URL
 )
 
 data class VpnGate204Result(
@@ -208,7 +213,6 @@ data class VpnGateTestProgress(
 data class VpnGateFetchRequest(
     val useWarp: Boolean = true,
     val preferActiveTunnel: Boolean = true,
-    val reusedPrimaryKey: Boolean = false,
     val warpConfig: WireGuardNativeConfig? = null,
     val probeJpNodes: Boolean = true,
     val timeoutSec: Int = 45
@@ -274,7 +278,6 @@ data class ProtonHumanVerificationChallenge(
 data class ProtonGuestRequest(
     val useWarp: Boolean = true,
     val preferActiveTunnel: Boolean = true,
-    val reusedPrimaryKey: Boolean = false,
     val warpConfig: WireGuardNativeConfig? = null,
     val account: ProtonGuestAccount? = null,
     val forceNewAccount: Boolean = false,
@@ -296,8 +299,7 @@ data class ProtonGuestResponse(
 )
 
 data class WarpWebProxyRequest(
-    val useWarp: Boolean = true,
-    val reusedPrimaryKey: Boolean = false,
+    val preferActiveTunnel: Boolean = false,
     val warpConfig: WireGuardNativeConfig? = null
 )
 
@@ -310,7 +312,8 @@ data class WarpWebProxyResponse(
 
 data class WarpGoogleProbeRequest(
     val warpConfig: WireGuardNativeConfig,
-    val timeoutMs: Int = 5000
+    val timeoutMs: Int = 5000,
+    val connectivityUrl: String = DEFAULT_CONNECTIVITY_URL
 )
 
 data class WarpGoogleProbeResponse(
@@ -326,7 +329,12 @@ data class ChainProtonRequest(
     val account: ProtonGuestAccount,
     val candidates: List<ProtonServerNode>,
     val exitCountry: String = "",
-    val pingTimeoutMs: Int = 7000
+    // A row selected on the All tab is still a manual choice.
+    val serverPinned: Boolean = false,
+    val serversFetchedAt: Long = 0L, // Unix seconds; older caches have no timestamp.
+    val pingTimeoutMs: Int = 7000,
+    val connectivityUrl: String = DEFAULT_CONNECTIVITY_URL,
+    val skipConnectivity: Boolean = false
 )
 
 data class ChainProtonResponse(
@@ -334,6 +342,7 @@ data class ChainProtonResponse(
     val assignedIp: String = "",
     val selectedIndex: Int = -1,
     val selectedServer: ProtonServerNode? = null,
+    val regionRttMs: Long = 0L, // WARP → Proton region sample, not the end-to-end HTTP check.
     val google204Ms: Long = -1L,
     val triedCount: Int = 0,
     val updatedAccount: ProtonGuestAccount? = null,
@@ -403,7 +412,8 @@ data class MasqueNativeConfig(
 
 data class MasqueProbeRequest(
     val masqueConfig: MasqueNativeConfig,
-    val timeoutMs: Int = 8000
+    val timeoutMs: Int = 8000,
+    val connectivityUrl: String = DEFAULT_CONNECTIVITY_URL
 )
 
 data class MasqueProbeResponse(

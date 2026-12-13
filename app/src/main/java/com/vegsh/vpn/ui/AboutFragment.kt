@@ -8,12 +8,14 @@ import android.os.Bundle
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import android.view.inputmethod.InputMethodManager
 import android.widget.Toast
 import androidx.fragment.app.Fragment
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.vegsh.vpn.BuildConfig
+import com.vegsh.vpn.data.DEFAULT_CONNECTIVITY_URL
 import com.vegsh.vpn.data.OpenSourceItem
 import com.vegsh.vpn.data.OpenSourceRegistry
 import com.vegsh.vpn.data.PrefsStore
@@ -47,9 +49,40 @@ class AboutFragment : Fragment() {
         super.onViewCreated(view, savedInstanceState)
         store = PrefsStore(requireContext())
 
-        binding.swGoogleConnectivityCheck.isChecked = store.isGoogleConnectivityCheckEnabled()
-        binding.swGoogleConnectivityCheck.setOnCheckedChangeListener { _, checked ->
-            store.setGoogleConnectivityCheckEnabled(checked)
+        val urlField = binding.etConnectivityUrl
+        val enabled = store.isConnectivityCheckEnabled()
+        binding.swConnectivityCheck.isChecked = enabled
+        binding.layoutConnectivityUrl.visibility = if (enabled) View.VISIBLE else View.GONE
+        urlField.setText(store.getConnectivityUrl())
+        fun finishEditing() {
+            urlField.clearFocus()
+            requireContext().getSystemService(InputMethodManager::class.java)
+                ?.hideSoftInputFromWindow(urlField.windowToken, 0)
+        }
+        binding.swConnectivityCheck.setOnCheckedChangeListener { _, checked ->
+            store.setConnectivityCheckEnabled(checked)
+            if (!checked && urlField.hasFocus()) finishEditing()
+            binding.layoutConnectivityUrl.visibility = if (checked) View.VISIBLE else View.GONE
+            urlField.error = null
+            urlField.setText(store.getConnectivityUrl())
+        }
+        binding.btnApplyConnectivityUrl.setOnClickListener {
+            val applied = store.applyConnectivityUrl(urlField.text.toString())
+            if (applied == null) {
+                urlField.requestFocus()
+                urlField.error = "请输入有效的 HTTP 或 HTTPS 网址"
+                return@setOnClickListener
+            }
+            urlField.error = null
+            urlField.setText(applied)
+            finishEditing()
+            Toast.makeText(requireContext(), "已应用连通性测试网址", Toast.LENGTH_SHORT).show()
+        }
+        binding.btnResetConnectivityUrl.setOnClickListener {
+            // Reset only the draft. Do not write preferences or notify the VPN.
+            urlField.error = null
+            urlField.setText(DEFAULT_CONNECTIVITY_URL)
+            urlField.setSelection(0)
         }
 
         val initialLanEnabled = store.isLanProxyEnabled()

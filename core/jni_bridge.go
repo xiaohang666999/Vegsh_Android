@@ -25,13 +25,13 @@ func VegshScanWarpEndpoints(reqCStr *C.char) *C.char {
 }
 
 //export VegshGetScanProgress
-func VegshGetScanProgress() *C.char {
-	return C.CString(GetWarpScanProgressJSON())
+func VegshGetScanProgress(since C.longlong) *C.char {
+	return C.CString(warpScanProgressSince(int64(since)))
 }
 
 //export VegshCancelWarpScan
-func VegshCancelWarpScan() {
-	CancelWarpScan()
+func VegshCancelWarpScan(scanID C.longlong) {
+	CancelWarpScan(int64(scanID))
 }
 
 //export VegshStartWireGuard
@@ -85,8 +85,8 @@ func VegshStopVpn() *C.char {
 }
 
 //export VegshGetStats
-func VegshGetStats() *C.char {
-	return C.CString(GetStatsJSON())
+func VegshGetStats(traffic C.int) *C.char {
+	return C.CString(GetStatsJSON(traffic != 0))
 }
 
 //export VegshFetchVpnGateNodes
@@ -193,8 +193,10 @@ func VegshStopLanProxy() {
 	globalLanProxy.Stop()
 }
 
-//export VegshPingActiveGoogle204
-func VegshPingActiveGoogle204(timeoutMs C.int) *C.char {
-	return C.CString(globalEngine.PingActiveTunnelGoogle204(int(timeoutMs)))
+//export VegshPingActiveConnectivity
+func VegshPingActiveConnectivity(url *C.char, timeoutMs C.int) *C.char {
+	return C.CString(globalEngine.PingActiveConnectivity(C.GoString(url), int(timeoutMs)))
 }
 
+//export VegshCancelActivePing
+func VegshCancelActivePing() { globalEngine.CancelActivePing() }

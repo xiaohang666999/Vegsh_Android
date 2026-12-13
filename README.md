@@ -1,6 +1,6 @@
 # Vegsh
 
-**Vegsh** 是一款基于 Android 平台的自包含多协议 VPN 客户端（当前版本 `v1.2.4`，包名 `com.vegsh.vpn`），内置纯 Go 实现的 **WireGuard (`wireguard-go`) + AmneziaWG (AWG) + MASQUE (RFC 9484 CONNECT-IP over HTTP/3 & HTTP/2) + OpenVPN (`minivpn`) + `gVisor netstack`** 链式代理内核，无需依赖外部 VPN 客户端即可直接完成 **Cloudflare WARP 节点优选、多协议 WARP 直连、VPNGate 链式/直连** 以及 **Proton VPN 游客免邮箱注册 + 链式代理（WARP → Proton VPN）**。
+**Vegsh** 是一款基于 Android 平台的自包含多协议 VPN 客户端（当前版本 `v1.2.5`，包名 `com.vegsh.vpn`），内置纯 Go 实现的 **WireGuard (`wireguard-go`) + AmneziaWG (AWG) + MASQUE (RFC 9484 CONNECT-IP over HTTP/3 & HTTP/2) + OpenVPN (`minivpn`) + `gVisor netstack`** 链式代理内核，无需依赖外部 VPN 客户端即可直接完成 **Cloudflare WARP 节点优选、多协议 WARP 直连、VPNGate 链式/直连** 以及 **Proton VPN 游客免邮箱注册 + 链式代理（WARP → Proton VPN）**。
 
 - **项目主页**：https://github.com/xiaohang666999/Vegsh_Android
 - **Release 下载**：https://github.com/xiaohang666999/Vegsh_Android/releases
@@ -25,15 +25,18 @@
 - **嵌入式人机验证（Code 9001）**：遇到 Proton 要求人机验证时，自动启动本地 WARP HTTP/CONNECT 代理并结合 AndroidX WebKit `ProxyController` 在应用内弹出官方 `verify.proton.me` 验证弹窗，验证通过后自动续传令牌完成注册。
 
 ### 4. 出口连接
-- **VPNGate**：家宽节点优先，并显示「家宽」标签。该标签根据运营者信息、反向 DNS 和运营商特征推断，不代表运营商认证。可按地区筛选；延迟测试后，同类节点按可用性和 204 延迟排序。
-- **Proton VPN**：选中单个地区后，点「连接 · 地区名」。优先尝试区内低负载节点，连接失败只在该地区重试；「全部」不限制地区。地区选择在重新连接时保留。
+- **VPNGate**：家宽节点优先，并显示「家宽」标签。该标签根据运营者信息、反向 DNS 和运营商特征推断，不代表运营商认证。可按地区筛选；延迟测试后，同类节点按可用性和连通性测试延迟排序。
+- **Proton VPN**：自动模式按 WARP 隧道内的地区延迟、区内节点负载依次升序选择。指定地区时仅在该地区内重试。
 - **指定出口**：单个节点的「链式使用」按钮直接连接该节点，VPNGate 另有直连模式。
 
 ### 5. WARP 节点
-- 启动时按上次的扫描范围快速刷新，自动选择本轮按延迟排序的第一项。启动本身不会发起 VPN 连接。
-- 刷新期间请求连接，首个可用节点出现后立即结束扫描并连接，不用旧缓存代替本轮结果。启用 Google 连通性测试时，仅通过验证的节点可用。等待可取消，扫描失败或停止且无新节点时不发起连接。
+- 未连接时启动应用，按上次的扫描范围快速刷新，自动选择本轮按延迟排序的第一项。连接中或已连接时再次打开应用，不自动刷新或重置选择。
+- 刷新期间请求连接，首个可用节点出现后停止探测，底层扫描退出后立即连接，不用旧缓存代替本轮结果。启用连通性测试时，仅通过验证的节点可用。等待可取消，扫描失败或停止且无新节点时不发起连接。
 - 点击列表中的节点即切换至 WARP 直连并锁定其 IP 和端口。AWG 保留原协议；MASQUE 使用独立端点，因此手动点选 WireGuard 节点时会切到 WireGuard。仅 VPNGate 直连和 MASQUE 连接不依赖此列表。
-- 支持 IPv4、IPv6、双栈、仅 8.x 以及手动全量扫描。连接后每 5 秒检查一次 Google 204 连通性，异常通知提供「刷新并切换」。
+- 快速刷新采用 32 路握手、12 路验证；全量扫描采用 40 路握手、14 路验证。已连接时手动扫描不降低并发。快速刷新对每个地址最多尝试 3 个端口，优先复用本轮有响应的端口。全量扫描保留完整端口列表。连通性验证通过即显示节点，地区查询不阻塞首个结果。扫描的短时验证隧道一次只收发单个数据包；不改变常驻 VPN 的收发配置。
+- 支持 IPv4、IPv6、双栈、仅 8.x 以及手动全量扫描。WARP 已连接时，手动扫描使用独立账号，Proton 和 VPNGate 刷新复用现有 WARP 隧道。
+- 设置 → 连通性测试：默认 `https://www.google.com/generate_204`，可改为返回 HTTP 200 或 204 的 HTTP(S) 网址。点击「应用」立即保存；「重置」只把默认网址填回输入框。不要填写包含敏感信息的网址。已启动的批次使用开始时的地址，新扫描、连接和延迟测试使用已应用的地址。
+- 开关关闭时不做自动网址检测；手动 VPNGate 延迟测试仍使用已保存的网址。开启时，已连接隧道每隔 5 秒（前台）或 30 秒（后台）检查连通性，失败后再次确认再提醒；切换网址无需重连。只有首页可见时每秒读取流量，其他页面或后台每 10 秒只检查内核运行状态。
 
 ### 6. 局域网代理共享、分应用代理与应用内更新
 - **局域网代理共享（HTTP / SOCKS5）**：通过 `TunnelMux` 活动隧道复用器在单一端口同时提供 HTTP / HTTPS `CONNECT` 与 SOCKS5 代理，支持自定义端口并在已连接时热启停。
@@ -53,14 +56,18 @@ Android App (Kotlin / Material 3)
          ▼
 libvegshcore.so (Go CGO Shared Library: arm64-v8a / armeabi-v7a)
   ├── engine.go           # WireGuard / AWG / MASQUE / OpenVPN / Proton 链式核心引擎
-  ├── tunnel_mux.go       # 活动隧道 L3 四元组复用器与隧道内实时 Google 204 探测
+  ├── tunnel_mux.go       # 活动隧道 L3 四元组复用器与隧道内连通性探测
   ├── lan_proxy.go        # 局域网共享单端口混合 HTTP / SOCKS5 代理服务器
-  ├── masque.go           # Cloudflare WARP MASQUE 两步注册、H3 QUIC / H2 TCP CONNECT-IP 隧道与 204 探测
+  ├── masque.go           # Cloudflare WARP MASQUE 两步注册、H3 QUIC / H2 TCP CONNECT-IP 隧道与连通性探测
   ├── reserved_bind.go    # WireGuard Reserved 字节注入 + AmneziaWG (AWG) CPS 伪装包与垃圾包混淆 Bind
   ├── proton.go           # Proton 游客注册、人机验证解析、本地 WARP 网页代理与双重 WG 链路
-  ├── vpngate_204.go      # 基于 netstack 的 HTTPS Google 204 探测与 20 并发测试器
+  ├── proton_selection.go # WARP 隧道内的 Proton 地区延迟采样与区内低负载优选
+  ├── connectivity.go     # 隧道内 HTTP(S) 连通性测试与网址解析
+  ├── vpngate_204.go      # VPNGate 延迟测试与 WARP 连接前验证
   ├── vpngate_fetch.go    # 通过 WARP / 直连拉取与解析 VPNGate CSV 节点
-  ├── warp_scanner.go     # WireGuard 握手探测、并发 Google 204 过滤与 WARP 节点双栈优选扫描
+  ├── warp_scanner.go     # WireGuard 握手探测、连通性过滤与增量进度
+  ├── warp_probe.go       # 扫描专用 UDP 收发与端口调度
+  ├── warp_probe_net.go   # 仅用于节点验证的短时网络栈
   ├── ovpn_parser.go      # .ovpn 配置解析器
   └── third_party/minivpn # 定制版纯 Go OpenVPN 内核（支持 P_DATA_V1/V2 协商、快速超时控制等）
 ```
