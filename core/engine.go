@@ -62,6 +62,7 @@ type EngineStats struct {
 	RxBytes    int64  `json:"rxBytes"`
 	TxBytes    int64  `json:"txBytes"`
 	LastError  string `json:"lastError"`
+	AdBlocked  int64  `json:"adBlocked"`
 }
 
 type VpnEngine struct {
@@ -359,9 +360,10 @@ func (e *VpnEngine) StartWireGuard(tunFd int, cfg WireGuardConfig) error {
 		return errors.New(msg)
 	}
 
-	mux, muxErr := NewTunnelMux(cfg.AddressV4, cfg.AddressV6, cfg.MTU)
+	mux, _ := NewTunnelMux(cfg.AddressV4, cfg.AddressV6, cfg.MTU) // nil on error
 	var wgTun tun.Device = tunDev
-	if muxErr == nil && mux != nil {
+	// Ad blocking needs the wrapper even if the internal netstack failed.
+	if mux != nil || adDNS.Load() != nil {
 		wgTun = WrapTunWithMux(tunDev, mux)
 	}
 
@@ -1114,8 +1116,11 @@ func (e *VpnEngine) AttachTunToOpenVPN(tunFd int) error {
 		})
 	}
 
+	filter := newTunFilter(mtu, func(pkt []byte) { _, _ = tunFile.Write(pkt) })
+
 	// TUN -> OpenVPN (uplink)
 	go func() {
+		defer filter.Close()
 		buf := make([]byte, 65535)
 		for {
 			n, err := tunFile.Read(buf)
@@ -1132,6 +1137,12 @@ func (e *VpnEngine) AttachTunToOpenVPN(tunFd int) error {
 			}
 			// Forward IPv4 packets into OpenVPN tunnel (copy slice since TUN.Write sends on channel)
 			if (buf[0] >> 4) != 4 {
+				continue
+			}
+			if reply, drop := filter.Uplink(buf[:n]); drop {
+				if len(reply) > 0 {
+					_, _ = tunFile.Write(reply)
+				}
 				continue
 			}
 			pkt := make([]byte, n)
@@ -1165,6 +1176,7 @@ func (e *VpnEngine) AttachTunToOpenVPN(tunFd int) error {
 				e.rxBytes.Add(int64(n))
 				continue
 			}
+			filter.Downlink(buf[:n])
 			written, err := tunFile.Write(buf[:n])
 			if err != nil {
 				if !errors.Is(err, os.ErrClosed) {
@@ -1406,6 +1418,7 @@ func (e *VpnEngine) stats(includeTraffic bool) EngineStats {
 		RxBytes:    rx,
 		TxBytes:    tx,
 		LastError:  lastError,
+		AdBlocked:  adBlocked.Load(),
 	}
 }
 

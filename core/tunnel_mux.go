@@ -282,6 +282,7 @@ func (m *TunnelMux) Close() {
 type muxTunDevice struct {
 	real      tun.Device
 	mux       *TunnelMux
+	filter    *tunFilter // regional routing and ad blocking
 	uplinkCh  chan []byte
 	closeOnce sync.Once
 	closedCh  chan struct{}
@@ -294,6 +295,8 @@ func WrapTunWithMux(real tun.Device, mux *TunnelMux) tun.Device {
 		uplinkCh: make(chan []byte, 256),
 		closedCh: make(chan struct{}),
 	}
+	mtu, _ := real.MTU() // 0 on error: the filter falls back to 1280
+	d.filter = newTunFilter(mtu, d.writeLocal)
 
 	// Reader 1: Android system TUN -> WireGuard device
 	go func() {
@@ -320,6 +323,10 @@ func WrapTunWithMux(real tun.Device, mux *TunnelMux) tun.Device {
 				}
 				pkt := make([]byte, sz)
 				copy(pkt, bufs[i][hdrOffset:hdrOffset+sz])
+				if reply, drop := d.filter.Uplink(pkt); drop {
+					d.writeLocal(reply)
+					continue
+				}
 				select {
 				case d.uplinkCh <- pkt:
 				case <-d.closedCh:
@@ -331,6 +338,9 @@ func WrapTunWithMux(real tun.Device, mux *TunnelMux) tun.Device {
 
 	// Reader 2: Internal netstack (LAN proxy & active health check) -> WireGuard device
 	go func() {
+		if mux == nil {
+			return
+		}
 		bufs := [][]byte{make([]byte, 65535)}
 		sizes := []int{0}
 		for {
@@ -354,6 +364,18 @@ func WrapTunWithMux(real tun.Device, mux *TunnelMux) tun.Device {
 	}()
 
 	return d
+}
+
+// writeLocal returns a locally generated packet to Android. The offset leaves
+// room for the header some TUN implementations prepend.
+func (d *muxTunDevice) writeLocal(pkt []byte) {
+	if len(pkt) == 0 {
+		return
+	}
+	const offset = 16
+	buf := make([]byte, offset+len(pkt))
+	copy(buf[offset:], pkt)
+	_, _ = d.real.Write([][]byte{buf}, offset)
 }
 
 func (d *muxTunDevice) File() *os.File {
@@ -407,6 +429,7 @@ func (d *muxTunDevice) Write(bufs [][]byte, offset int) (int, error) {
 			intercepted++
 			continue
 		}
+		d.filter.Downlink(pkt)
 		forward = append(forward, b)
 	}
 	if len(forward) == 0 {
@@ -432,6 +455,7 @@ func (d *muxTunDevice) Close() error {
 	var err error
 	d.closeOnce.Do(func() {
 		close(d.closedCh)
+		d.filter.Close()
 		d.mux.Close()
 		err = d.real.Close()
 	})
@@ -454,6 +478,12 @@ func (e *VpnEngine) DialActiveTunnel(ctx context.Context, network, address strin
 	e.mu.Unlock()
 	if !running || mux == nil {
 		return nil, errors.New("当前未连接 VPN")
+	}
+	if host, _, err := net.SplitHostPort(address); err == nil && adBlocksHost(host) {
+		return nil, errAdBlocked
+	}
+	if conn, handled, err := geoDialTunnel(ctx, mux, network, address); handled {
+		return conn, err
 	}
 	return mux.DialContext(ctx, network, address)
 }
@@ -516,9 +546,11 @@ func (e *VpnEngine) PingActiveConnectivity(rawURL string, timeoutMs int) string 
 		}
 		e.mu.Unlock()
 	}()
-	ip, err := target.resolve(ctx, mux.resolver)
+	// The status dot reports what apps see, so a DNS failure counts as a
+	// failure and the default URL must answer exactly 204.
+	ip, err := target.lookup(ctx, mux.resolver)
 	if err != nil {
 		return reply(-1, err)
 	}
-	return reply(target.probe(ctx, mux, ip, false))
+	return reply(target.probe(ctx, mux, ip, true))
 }

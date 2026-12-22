@@ -1513,7 +1513,8 @@ func (e *VpnEngine) AttachTunToProton(tunFd int, reqJSON string) error {
 
 	mux, muxErr := NewTunnelMux("10.2.0.2", "", protonMTU(warpNet))
 	var protonTun tun.Device = tunDev
-	if muxErr == nil && mux != nil {
+	// Ad blocking needs the wrapper even if the internal netstack failed.
+	if mux != nil || adDNS.Load() != nil {
 		protonTun = WrapTunWithMux(tunDev, mux)
 	}
 

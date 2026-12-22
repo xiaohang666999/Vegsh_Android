@@ -30,8 +30,13 @@ extern char* VegshProbeMasqueGoogle204(char* req);
 extern char* VegshStartMasque(int tunFd, char* cfg);
 extern char* VegshStartLanProxy(int port);
 extern void VegshStopLanProxy(void);
+extern char* VegshDownloadViaTunnel(char* url, char* path, long long maxBytes, int timeoutMs);
 extern char* VegshPingActiveConnectivity(char* url, int timeoutMs);
 extern void VegshCancelActivePing(void);
+extern int VegshLoadAdBlockRules(char* path);
+extern void VegshSetAdBlockDNS(char* upstreams);
+extern char* VegshSetGeoRoute(char* config);
+extern void VegshSetGeoNetwork(char* servers, int hasIPv6);
 
 static jstring cstr_to_jstring_and_free(JNIEnv* env, char* s) {
     if (s == NULL) {
@@ -263,6 +268,22 @@ Java_com_vegsh_vpn_core_NativeVpnCore_pingActiveConnectivity(JNIEnv* env, jobjec
     return cstr_to_jstring_and_free(env, result);
 }
 
+JNIEXPORT jstring JNICALL
+Java_com_vegsh_vpn_core_NativeVpnCore_downloadViaTunnel(JNIEnv* env, jobject thiz, jstring url, jstring path, jlong maxBytes, jint timeoutMs) {
+    (void)thiz;
+    const char* address = (*env)->GetStringUTFChars(env, url, NULL);
+    if (address == NULL) return NULL;
+    const char* target = (*env)->GetStringUTFChars(env, path, NULL);
+    if (target == NULL) {
+        (*env)->ReleaseStringUTFChars(env, url, address);
+        return NULL;
+    }
+    char* result = VegshDownloadViaTunnel((char*)address, (char*)target, (long long)maxBytes, (int)timeoutMs);
+    (*env)->ReleaseStringUTFChars(env, url, address);
+    (*env)->ReleaseStringUTFChars(env, path, target);
+    return cstr_to_jstring_and_free(env, result);
+}
+
 JNIEXPORT void JNICALL
 Java_com_vegsh_vpn_core_NativeVpnCore_cancelActivePing(JNIEnv* env, jobject thiz) {
     (void)env;
@@ -270,3 +291,40 @@ Java_com_vegsh_vpn_core_NativeVpnCore_cancelActivePing(JNIEnv* env, jobject thiz
     VegshCancelActivePing();
 }
 
+JNIEXPORT jint JNICALL
+Java_com_vegsh_vpn_core_NativeVpnCore_loadAdBlockRules(JNIEnv* env, jobject thiz, jstring path) {
+    (void)thiz;
+    const char* p = (*env)->GetStringUTFChars(env, path, NULL);
+    if (p == NULL) return -1;
+    int count = VegshLoadAdBlockRules((char*)p);
+    (*env)->ReleaseStringUTFChars(env, path, p);
+    return (jint)count;
+}
+
+JNIEXPORT void JNICALL
+Java_com_vegsh_vpn_core_NativeVpnCore_setAdBlockDns(JNIEnv* env, jobject thiz, jstring upstreams) {
+    (void)thiz;
+    const char* list = (*env)->GetStringUTFChars(env, upstreams, NULL);
+    if (list == NULL) return;
+    VegshSetAdBlockDNS((char*)list);
+    (*env)->ReleaseStringUTFChars(env, upstreams, list);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_vegsh_vpn_core_NativeVpnCore_setGeoRoute(JNIEnv* env, jobject thiz, jstring config) {
+    (void)thiz;
+    const char* json = (*env)->GetStringUTFChars(env, config, NULL);
+    if (json == NULL) return (*env)->NewStringUTF(env, "");
+    char* result = VegshSetGeoRoute((char*)json);
+    (*env)->ReleaseStringUTFChars(env, config, json);
+    return cstr_to_jstring_and_free(env, result);
+}
+
+JNIEXPORT void JNICALL
+Java_com_vegsh_vpn_core_NativeVpnCore_setGeoNetwork(JNIEnv* env, jobject thiz, jstring servers, jboolean hasIPv6) {
+    (void)thiz;
+    const char* list = (*env)->GetStringUTFChars(env, servers, NULL);
+    if (list == NULL) return;
+    VegshSetGeoNetwork((char*)list, hasIPv6 ? 1 : 0);
+    (*env)->ReleaseStringUTFChars(env, servers, list);
+}

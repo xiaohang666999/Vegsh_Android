@@ -15,6 +15,7 @@ import com.vegsh.vpn.data.MasqueRegisterResponse
 import com.vegsh.vpn.data.MasqueStartResponse
 import com.vegsh.vpn.data.ProtonGuestRequest
 import com.vegsh.vpn.data.ProtonGuestResponse
+import com.vegsh.vpn.data.TunnelDownload
 import com.vegsh.vpn.data.VpnGateFetchRequest
 import com.vegsh.vpn.data.VpnGateFetchResponse
 import com.vegsh.vpn.data.VpnGateTestProgress
@@ -71,7 +72,12 @@ object NativeVpnCore {
     external fun startLanProxy(port: Int): String
     external fun stopLanProxy()
     private external fun pingActiveConnectivity(url: String, timeoutMs: Int): String
+    private external fun downloadViaTunnel(url: String, path: String, maxBytes: Long, timeoutMs: Int): String
     external fun cancelActivePing()
+    private external fun loadAdBlockRules(path: String): Int
+    private external fun setAdBlockDns(upstreams: String)
+    private external fun setGeoRoute(config: String): String
+    private external fun setGeoNetwork(servers: String, hasIPv6: Boolean)
 
     data class KeyPairResult(
         val privateKey: String = "",
@@ -307,6 +313,31 @@ object NativeVpnCore {
     fun stopLanProxySafe() {
         if (!loaded) return
         runCatching { stopLanProxy() }
+    }
+
+    /** Replaces the live ad block rules; an empty path unloads them. Returns the count or -1. */
+    fun loadAdBlockRulesSafe(path: String): Int =
+        if (!loaded) -1 else runCatching { loadAdBlockRules(path) }.getOrDefault(-1)
+
+    /** Real resolvers behind the filtering ones for the next tunnel; empty disables filtering. */
+    fun setAdBlockDnsSafe(upstreams: List<String>) {
+        if (loaded) runCatching { setAdBlockDns(upstreams.joinToString(",")) }
+    }
+
+    /** Replies "OK:<address rules>,<domain rules>", "ERROR:<reason>", or "" without the core. */
+    fun setGeoRouteSafe(config: String): String =
+        if (!loaded) "" else runCatching { setGeoRoute(config) }.getOrDefault("")
+
+    fun setGeoNetworkSafe(servers: List<String>, hasIPv6: Boolean) {
+        if (loaded) runCatching { setGeoNetwork(servers.joinToString(","), hasIPv6) }
+    }
+
+    /** Saves [url] to [path] through the connected tunnel. Blocks. */
+    fun downloadViaTunnelSafe(url: String, path: String, maxBytes: Long, timeoutMs: Int = 90_000): TunnelDownload {
+        if (!loaded) return TunnelDownload(noTunnel = true)
+        return runCatching {
+            gson.fromJson(downloadViaTunnel(url, path, maxBytes, timeoutMs), TunnelDownload::class.java)
+        }.getOrNull() ?: TunnelDownload(noTunnel = true)
     }
 
     fun pingActiveConnectivityParsed(url: String, timeoutMs: Int = 4500): ActivePingResponse {

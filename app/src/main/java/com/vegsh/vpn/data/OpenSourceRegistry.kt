@@ -27,6 +27,18 @@ object OpenSourceRegistry {
             url = "https://github.com/google/gvisor"
         ),
         OpenSourceItem(
+            name = "v2fly/domain-list-community",
+            role = "按地区分流使用的域名分类数据（按需下载）",
+            license = "MIT License",
+            url = "https://github.com/v2fly/domain-list-community"
+        ),
+        OpenSourceItem(
+            name = "Loyalsoldier/geoip",
+            role = "按地区分流使用的国家 IP 地址段（按需下载）；包含 MaxMind（https://www.maxmind.com）提供的 GeoLite2 数据",
+            license = "CC-BY-SA-4.0",
+            url = "https://github.com/Loyalsoldier/geoip"
+        ),
+        OpenSourceItem(
             name = "uTLS (refraction-networking/utls)",
             role = "minivpn 依赖的 TLS 控制通道握手实现",
             license = "BSD-3-Clause License",
@@ -67,6 +79,12 @@ object OpenSourceRegistry {
             role = "JSON 数据解析与本地配置持久化序列化",
             license = "Apache-2.0 License",
             url = "https://github.com/google/gson"
+        ),
+        OpenSourceItem(
+            name = "anti-AD",
+            role = "内置广告与跟踪域名规则（用于 DNS 层广告拦截）",
+            license = "MIT License",
+            url = "https://github.com/privacy-protection-tools/anti-AD"
         ),
         OpenSourceItem(
             name = "VPN Gate Academic Experiment Project (University of Tsukuba)",

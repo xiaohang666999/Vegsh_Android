@@ -201,7 +201,7 @@ func FetchVpnGateNodes(reqJSON string) string {
 			lastErr = err
 			continue
 		}
-		hreq.Header.Set("User-Agent", "vegsh/1.2.6 Android")
+		hreq.Header.Set("User-Agent", "vegsh/1.2.7 Android")
 		resp, err := httpClient.Do(hreq)
 		if err != nil {
 			lastErr = err

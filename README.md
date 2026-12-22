@@ -1,6 +1,6 @@
 # Vegsh
 
-**Vegsh** 是一款基于 Android 平台的自包含多协议 VPN 客户端（当前版本 `v1.2.6`，包名 `com.vegsh.vpn`），内置纯 Go 实现的 **WireGuard (`wireguard-go`) + AmneziaWG (AWG) + MASQUE (RFC 9484 CONNECT-IP over HTTP/3 & HTTP/2) + OpenVPN (`minivpn`) + `gVisor netstack`** 链式代理内核，无需依赖外部 VPN 客户端即可直接完成 **Cloudflare WARP 节点优选、多协议 WARP 直连、VPNGate 链式/直连** 以及 **Proton VPN 游客免邮箱注册 + 链式代理（WARP → Proton VPN）**。
+**Vegsh** 是一款基于 Android 平台的自包含多协议 VPN 客户端（当前版本 `v1.2.7`，包名 `com.vegsh.vpn`），内置纯 Go 实现的 **WireGuard (`wireguard-go`) + AmneziaWG (AWG) + MASQUE (RFC 9484 CONNECT-IP over HTTP/3 & HTTP/2) + OpenVPN (`minivpn`) + `gVisor netstack`** 链式代理内核，无需依赖外部 VPN 客户端即可直接完成 **Cloudflare WARP 节点优选、多协议 WARP 直连、VPNGate 链式/直连** 以及 **Proton VPN 游客免邮箱注册 + 链式代理（WARP → Proton VPN）**。
 
 - **项目主页**：https://github.com/xiaohang666999/Vegsh_Android
 - **历史版本**：https://github.com/xiaohang666999/Vegsh_Android/releases
@@ -34,17 +34,33 @@
 - 刷新期间请求连接，首个可用节点出现后停止探测，底层扫描退出后立即连接，不用旧缓存代替本轮结果。启用连通性测试时，仅通过验证的节点可用。等待可取消，扫描失败或停止且无新节点时不发起连接。
 - 点击节点即可按当前协议直连。MASQUE 锁定 IP、端口和传输方式；同一地址的 H3 和 H2 分开显示。切换到链式模式后可继续使用所选首跳。仅 VPNGate 直连不依赖 WARP 节点。
 - **MASQUE 扫描**：按设备配置及消费版 WARP 入口尝试 IPv4、IPv6 或双栈。可选自动、仅 HTTP/3、仅 HTTP/2。使用真实 CONNECT-IP 握手计时；开启连通性测试后，还会通过同一隧道验证网址并单独显示耗时。快速刷新优先常用端口；全量扫描扩展 QUIC 候选端口。
-- **MASQUE 重连**：自动选点允许在所选范围内尝试其他端点和传输方式，固定节点时按原选择重连，不切换为 WireGuard。会话意外断开时尝试恢复，每分钟最多一次。通知中的「刷新并切换」可主动替换失效节点。实际地址与传输方式显示在主页。
+- **MASQUE 重连**：自动选点允许在所选范围内尝试其他端点和传输方式，固定节点时按原选择重连，不切换为 WireGuard。会话意外断开时尝试恢复，每分钟最多一次。实际地址与传输方式显示在主页。
 - **MASQUE 出口操作**：已连接时，VPNGate 列表、延迟测试、Proton 注册、证书、列表和人机验证复用当前首跳。未连接时按 MASQUE 配置建立临时隧道，验证代理不可用时提示重试，不绕过隧道直连。Proton 和 VPNGate 的第二跳协议不变。
 - **WireGuard / AWG 扫描**：快速刷新采用 32 路握手、12 路验证；全量扫描采用 40 路握手、14 路验证。已连接时手动扫描不降低并发。快速刷新对每个地址最多尝试 3 个端口，优先复用本轮有响应的端口。全量扫描保留完整端口列表。连通性验证通过即显示节点，地区查询不阻塞首个结果。扫描的短时验证隧道一次只收发单个数据包；不改变常驻 VPN 的收发配置。
 - WireGuard / AWG 支持 IPv4、IPv6、双栈、仅 8.x 以及手动全量扫描。WARP 已连接时，手动扫描使用独立账号，Proton 和 VPNGate 刷新复用现有 WARP 隧道。
-- 设置 → 连通性测试：默认 `https://www.google.com/generate_204`，可改为返回 HTTP 200 或 204 的 HTTP(S) 网址。点击「应用」立即保存；「重置」只把默认网址填回输入框。不要填写包含敏感信息的网址。已启动的批次使用开始时的地址，新扫描、连接和延迟测试使用已应用的地址。
-- 开关关闭时不做自动网址检测；手动 VPNGate 延迟测试仍使用已保存的网址。开启时，已连接隧道每隔 5 秒（前台）或 30 秒（后台）检查连通性，失败后再次确认再提醒；切换网址无需重连。只有首页可见时每秒读取流量，其他页面或后台每 10 秒只检查内核运行状态。
+- 设置 → 连接与检测 → 连通性测试：开关控制连接时是否验证节点；测试网址始终可编辑，首页状态点也使用它。默认 `http://cp.cloudflare.com/generate_204`，可改为返回 HTTP 200 或 204 的 HTTP(S) 网址。点击「应用」立即保存；「重置」只把默认网址填回输入框。不要填写包含敏感信息的网址。已启动的批次使用开始时的地址，新扫描、连接和延迟测试使用已应用的地址。
+- 开关关闭时连接过程不验证节点；手动 VPNGate 延迟测试仍使用已保存的网址。
+- **首页状态点**：右上角圆点显示当前隧道的连通状态。绿色表示检测通过，红色表示检测失败（超时、解析失败或响应不符；默认网址必须返回 204），灰色表示未连接或首次结果尚未返回。圆点不受「连通性测试」开关影响。仅首页可见时检测，间隔 5 秒、超时 5000 ms。切换网址无需重连。
+- 只有首页可见时每秒读取流量，其他页面或后台每 10 秒只检查内核运行状态。
 
-### 6. 局域网代理共享、分应用代理与应用内更新
+### 6. 广告与跟踪拦截
+- 设置 → 路由与保护 → 广告与跟踪拦截（默认关闭）。规则内置 [anti-AD](https://github.com/privacy-protection-tools/anti-AD) 域名列表，离线可用，可在「规则详情」中在线更新。
+- 实现：开启后系统 DNS 指向虚拟解析器 `198.18.0.53` / `198.18.0.54`，内核对命中的域名（含子域名）直接返回 `0.0.0.0` / `::`，其余查询原样转发给该模式原有的 DNS 服务器。只处理 DNS 报文，不解密流量，没有后台轮询。局域网代理访问命中域名时同样拒绝。
+- 生效时机：连接时开启则立即拦截；已连接后才打开开关需重新连接，关闭开关立即停止拦截。
+- 限制：系统「专用 DNS」指定主机名、应用自带 DoH 时查询不经过本应用；与内容同域名投放的广告无法按域名拦截。
+
+### 7. 按地区分流
+- 设置 → 路由与保护 → 按地区分流（默认全部关闭）。所选国家/地区的网站和应用不经过 VPN，直接使用当前网络，其余流量仍走隧道。
+- 数据按需下载，保存在应用私有目录：国家 IP 段来自 [Loyalsoldier/geoip](https://github.com/Loyalsoldier/geoip)，域名分类来自 [v2fly/domain-list-community](https://github.com/v2fly/domain-list-community)。VPN 已连接时经隧道下载，未连接或隧道失败时走当前网络；来源为 jsDelivr，失败时改用 GitHub；校验不通过时保留旧文件。广告规则更新走同一通道。「更新地理数据」更新全部已下载文件。
+- 匹配顺序：能看到域名时按域名规则，否则按 IP 段。域名规则覆盖中国、俄罗斯、伊朗、土库曼斯坦，其他地区只按 IP。局域网地址不受影响；广告拦截优先于分流。
+- 实现：命中的 TCP / UDP 连接交给第二个 gVisor 网络栈，用普通 socket 从当前网络发出（本应用不在自身 VPN 内）。命中域名的 DNS 查询发给当前网络的 DNS。局域网代理共享遵循相同规则。
+- 生效时机：IP 规则对已连接的隧道立即生效；域名规则需要虚拟解析器，已连接且广告拦截也未开启时，重新连接后生效。关闭地区后，已建立的直连连接保持到结束。
+- 限制：系统「专用 DNS」指定主机名、应用自带 DoH 时只能按 IP 分流；直连的域名查询对当前网络的 DNS 服务商可见；当前网络没有 IPv6 时，IPv6 目标仍走隧道。
+
+### 8. 局域网代理共享、分应用代理与应用内更新
 - **局域网代理共享（HTTP / SOCKS5）**：通过 `TunnelMux` 活动隧道复用器在单一端口同时提供 HTTP / HTTPS `CONNECT` 与 SOCKS5 代理，支持自定义端口并在已连接时热启停。
 - **分应用代理（Per-App VPN）**：支持全局代理、白名单、黑名单三种模式，自动排除自身防止回环。
-- **应用内更新**：首页与关于页支持检查 GitHub Releases 最新版本，在应用内下载 APK 并调起系统安装器。覆盖安装要求包名及签名一致。
+- **应用内更新**：首页与设置页支持检查 GitHub Releases 最新版本，在应用内下载 APK 并调起系统安装器。覆盖安装要求包名及签名一致。
 
 ---
 
@@ -60,6 +76,9 @@ Android App (Kotlin / Material 3)
 libvegshcore.so (Go CGO Shared Library: arm64-v8a / armeabi-v7a)
   ├── engine.go           # WireGuard / AWG / MASQUE / OpenVPN / Proton 链式核心引擎
   ├── tunnel_mux.go       # 活动隧道 L3 四元组复用器与隧道内连通性探测
+  ├── adblock.go          # 广告域名规则与 TUN 上的 DNS 过滤
+  ├── georoute.go         # 按地区分流：GeoIP / GeoSite 规则与直连网络栈
+  ├── download.go         # 经活动隧道下载规则文件
   ├── lan_proxy.go        # 局域网共享单端口混合 HTTP / SOCKS5 代理服务器
   ├── masque.go           # P-256 认证、H3 QUIC / H2 TCP CONNECT-IP 会话
   ├── masque_registration.go # Cloudflare WARP MASQUE 设备注册与端点解析
@@ -113,6 +132,8 @@ bash core/build_android_libs.sh
 ./gradlew :app:assembleRelease
 ```
 
+设置页新增功能请遵循 [设置页开发规范](docs/SETTINGS_UI.md)。
+
 要使用自己的签名，在根目录放置 `vegsh-release.jks`，通过环境变量 `VEGSH_STORE_PASSWORD`、`VEGSH_KEY_ALIAS`（默认 `vegsh`）和 `VEGSH_KEY_PASSWORD`（默认与仓库密码相同）传递签名参数。签名密钥不属于源码。未提供密钥时生成未签名 APK，可使用 Android SDK 的 `apksigner` 签名。
 
 产物目录：`app/build/outputs/apk/release/`。
@@ -123,6 +144,9 @@ bash core/build_android_libs.sh
 
 本项目集成或参考了以下优秀开源项目与公共服务：
 - [wireguard-go](https://git.zx2c4.com/wireguard-go) (MIT License)
+- [anti-AD](https://github.com/privacy-protection-tools/anti-AD) 广告域名规则 (MIT License)
+- [v2fly/domain-list-community](https://github.com/v2fly/domain-list-community) 域名分类数据 (MIT License)
+- [Loyalsoldier/geoip](https://github.com/Loyalsoldier/geoip) 国家 IP 段 (CC-BY-SA-4.0)。This product includes GeoLite2 data created by MaxMind, available from https://www.maxmind.com
 - [AmneziaWG (AWG)](https://github.com/amnezia-vpn/amneziawg-go) (MIT License)
 - [quic-go](https://github.com/quic-go/quic-go) & [connect-ip-go](https://github.com/Diniboy1123/connect-ip-go) (MIT License)
 - [ooni/minivpn](https://github.com/ooni/minivpn) (GPL-3.0 License)

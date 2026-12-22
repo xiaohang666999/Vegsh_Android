@@ -2,7 +2,7 @@ package com.vegsh.vpn.data
 
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
-const val DEFAULT_CONNECTIVITY_URL = "https://www.google.com/generate_204"
+const val DEFAULT_CONNECTIVITY_URL = "http://cp.cloudflare.com/generate_204"
 
 // Do not let the URL parser silently repair a missing host, malformed escape,
 // embedded credentials or line breaks. JNI receives a canonical ASCII URL.

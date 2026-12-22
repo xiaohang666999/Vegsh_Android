@@ -1,0 +1,108 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    style="@style/Widget.Vegsh.Settings">
+
+    <TextView
+        style="@style/Widget.Vegsh.Settings.SectionHeader"
+        android:text="路由与保护" />
+
+    <com.google.android.material.card.MaterialCardView style="@style/Widget.Vegsh.Settings.Card">
+
+        <LinearLayout style="@style/Widget.Vegsh.Settings.CardContent">
+
+            <LinearLayout style="@style/Widget.Vegsh.Settings.Row">
+
+                <LinearLayout style="@style/Widget.Vegsh.Settings.RowText">
+
+                    <TextView
+                        style="@style/Widget.Vegsh.Settings.Title"
+                        android:text="广告与跟踪拦截" />
+
+                    <TextView
+                        android:id="@+id/tvAdBlockStatus"
+                        style="@style/Widget.Vegsh.Settings.Summary" />
+                </LinearLayout>
+
+                <com.google.android.material.materialswitch.MaterialSwitch
+                    android:id="@+id/swAdBlock"
+                    style="@style/Widget.Vegsh.Settings.Switch"
+                    android:contentDescription="广告与跟踪拦截" />
+            </LinearLayout>
+
+            <TextView
+                android:id="@+id/tvAdBlockWarning"
+                style="@style/Widget.Vegsh.Settings.Summary"
+                android:layout_marginBottom="6dp"
+                android:text="系统已开启“专用 DNS”（指定主机名），域名查询会绕过拦截。请在系统网络设置中改为“自动”。"
+                android:textColor="@color/accent_amber"
+                android:visibility="gone" />
+
+            <View style="@style/Widget.Vegsh.Settings.Divider" />
+
+            <TextView
+                android:id="@+id/tvAdBlockDetailsToggle"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="?attr/selectableItemBackground"
+                android:clickable="true"
+                android:focusable="true"
+                android:gravity="center_vertical"
+                android:minHeight="44dp"
+                android:text="规则详情 ▾"
+                android:textColor="@color/accent_secondary"
+                android:textSize="13sp" />
+
+            <LinearLayout
+                android:id="@+id/layoutAdBlockDetails"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginBottom="4dp"
+                android:orientation="vertical"
+                android:visibility="gone">
+
+                <TextView
+                    android:id="@+id/tvAdBlockDetails"
+                    style="@style/Widget.Vegsh.Settings.Summary"
+                    android:lineSpacingExtra="3dp" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnUpdateAdRules"
+                    style="@style/Widget.Material3.Button.TonalButton"
+                    android:layout_width="wrap_content"
+                    android:layout_height="40dp"
+                    android:layout_marginTop="6dp"
+                    android:insetTop="0dp"
+                    android:insetBottom="0dp"
+                    android:text="更新规则"
+                    android:textSize="13sp" />
+            </LinearLayout>
+
+            <View style="@style/Widget.Vegsh.Settings.Divider" />
+
+            <LinearLayout
+                android:id="@+id/rowGeoRoute"
+                style="@style/Widget.Vegsh.Settings.Row"
+                android:background="?attr/selectableItemBackground"
+                android:clickable="true"
+                android:focusable="true">
+
+                <LinearLayout style="@style/Widget.Vegsh.Settings.RowText">
+
+                    <TextView
+                        style="@style/Widget.Vegsh.Settings.Title"
+                        android:text="按地区分流" />
+
+                    <TextView
+                        android:id="@+id/tvGeoRouteSummary"
+                        style="@style/Widget.Vegsh.Settings.Summary" />
+                </LinearLayout>
+
+                <ImageView
+                    android:layout_width="24dp"
+                    android:layout_height="24dp"
+                    android:importantForAccessibility="no"
+                    android:src="@drawable/ic_chevron_right" />
+            </LinearLayout>
+        </LinearLayout>
+    </com.google.android.material.card.MaterialCardView>
+</LinearLayout>

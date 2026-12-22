@@ -190,9 +190,42 @@ func VegshStopLanProxy() {
 	globalLanProxy.Stop()
 }
 
+//export VegshLoadAdBlockRules
+func VegshLoadAdBlockRules(path *C.char) C.int {
+	count, err := LoadAdBlockRules(C.GoString(path))
+	if err != nil {
+		return -1
+	}
+	return C.int(count)
+}
+
+//export VegshSetAdBlockDNS
+func VegshSetAdBlockDNS(upstreams *C.char) {
+	SetAdBlockDNS(C.GoString(upstreams))
+}
+
+//export VegshSetGeoRoute
+func VegshSetGeoRoute(config *C.char) *C.char {
+	ipRules, domainRules, err := LoadGeoRoute(C.GoString(config))
+	if err != nil {
+		return C.CString("ERROR:" + err.Error())
+	}
+	return C.CString(fmt.Sprintf("OK:%d,%d", ipRules, domainRules))
+}
+
+//export VegshSetGeoNetwork
+func VegshSetGeoNetwork(servers *C.char, hasIPv6 C.int) {
+	SetGeoNetwork(C.GoString(servers), hasIPv6 != 0)
+}
+
 //export VegshPingActiveConnectivity
 func VegshPingActiveConnectivity(url *C.char, timeoutMs C.int) *C.char {
 	return C.CString(globalEngine.PingActiveConnectivity(C.GoString(url), int(timeoutMs)))
+}
+
+//export VegshDownloadViaTunnel
+func VegshDownloadViaTunnel(url *C.char, path *C.char, maxBytes C.longlong, timeoutMs C.int) *C.char {
+	return C.CString(globalEngine.DownloadViaTunnel(C.GoString(url), C.GoString(path), int64(maxBytes), int(timeoutMs)))
 }
 
 //export VegshCancelActivePing

@@ -1,0 +1,85 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    style="@style/Widget.Vegsh.Settings">
+
+    <TextView
+        style="@style/Widget.Vegsh.Settings.SectionHeader"
+        android:text="连接与检测" />
+
+    <com.google.android.material.card.MaterialCardView style="@style/Widget.Vegsh.Settings.Card">
+
+        <LinearLayout style="@style/Widget.Vegsh.Settings.CardContent">
+
+            <LinearLayout style="@style/Widget.Vegsh.Settings.Row">
+
+                <LinearLayout style="@style/Widget.Vegsh.Settings.RowText">
+
+                    <TextView
+                        style="@style/Widget.Vegsh.Settings.Title"
+                        android:text="连通性测试" />
+
+                    <TextView
+                        style="@style/Widget.Vegsh.Settings.Summary"
+                        android:text="开启后连接时验证节点。首页状态圆点始终检测下方网址" />
+                </LinearLayout>
+
+                <com.google.android.material.materialswitch.MaterialSwitch
+                    android:id="@+id/swConnectivityCheck"
+                    style="@style/Widget.Vegsh.Settings.Switch"
+                    android:contentDescription="连通性测试" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:id="@+id/layoutConnectivityUrl"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginBottom="6dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <EditText
+                    android:id="@+id/etConnectivityUrl"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:background="@color/bg_surface_elevated"
+                    android:contentDescription="连通性测试网址"
+                    android:gravity="start|center_vertical"
+                    android:hint="HTTP 或 HTTPS 网址"
+                    android:importantForAutofill="no"
+                    android:inputType="textUri|textNoSuggestions|textMultiLine"
+                    android:maxLines="2"
+                    android:minHeight="48dp"
+                    android:padding="8dp"
+                    android:selectAllOnFocus="true"
+                    android:textColor="@color/text_primary"
+                    android:textColorHint="@color/text_secondary"
+                    android:textDirection="ltr"
+                    android:textSize="12sp" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnApplyConnectivityUrl"
+                    style="@style/Widget.Material3.Button.TonalButton"
+                    android:layout_width="wrap_content"
+                    android:layout_height="48dp"
+                    android:layout_marginStart="6dp"
+                    android:minWidth="48dp"
+                    android:paddingStart="10dp"
+                    android:paddingEnd="10dp"
+                    android:text="应用"
+                    android:textSize="13sp" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnResetConnectivityUrl"
+                    style="@style/Widget.Material3.Button.TextButton"
+                    android:layout_width="wrap_content"
+                    android:layout_height="48dp"
+                    android:minWidth="48dp"
+                    android:paddingStart="10dp"
+                    android:paddingEnd="10dp"
+                    android:text="重置"
+                    android:textSize="13sp" />
+            </LinearLayout>
+        </LinearLayout>
+    </com.google.android.material.card.MaterialCardView>
+</LinearLayout>

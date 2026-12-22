@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<androidx.core.widget.NestedScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:fillViewport="true">
+
+    <!-- One include per category. Read docs/SETTINGS_UI.md before adding one. -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:focusableInTouchMode="true"
+        android:orientation="vertical"
+        android:paddingStart="14dp"
+        android:paddingEnd="14dp"
+        android:paddingBottom="16dp">
+
+        <include
+            android:id="@+id/sectionConnectivity"
+            layout="@layout/settings_section_connectivity" />
+
+        <include
+            android:id="@+id/sectionProtection"
+            layout="@layout/settings_section_protection" />
+
+        <include
+            android:id="@+id/sectionSharing"
+            layout="@layout/settings_section_sharing" />
+
+        <include
+            android:id="@+id/sectionAbout"
+            layout="@layout/settings_section_about" />
+    </LinearLayout>
+</androidx.core.widget.NestedScrollView>

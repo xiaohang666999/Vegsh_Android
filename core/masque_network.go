@@ -205,9 +205,10 @@ func (n *masqueNetwork) DialContext(parent context.Context, network, address str
 }
 
 type masqueAttachment struct {
-	file  *os.File
-	mux   *TunnelMux
-	owner *VpnEngine
+	file   *os.File
+	mux    *TunnelMux
+	owner  *VpnEngine
+	filter *tunFilter // nil unless ad blocking is on
 }
 
 // Exactly one reader consumes CONNECT-IP traffic. Attaching the Android TUN
@@ -257,6 +258,7 @@ func (s *masqueSession) startBridge(cfg MasqueConfig) error {
 			pkt := buf[:size]
 			if direct := s.direct.Load(); direct != nil {
 				if !direct.mux.TryDeliverDownlink(pkt) {
+					direct.filter.Downlink(pkt)
 					if _, err := direct.file.Write(pkt); err != nil {
 						return
 					}
@@ -272,9 +274,12 @@ func (s *masqueSession) startBridge(cfg MasqueConfig) error {
 
 func (s *masqueSession) attachAndroid(e *VpnEngine, file *os.File) *TunnelMux {
 	mux := newTunnelMux(s.network, s.network)
-	s.direct.Store(&masqueAttachment{file: file, mux: mux, owner: e})
+	mtu, _ := s.network.MTU()
+	filter := newTunFilter(mtu, func(pkt []byte) { _, _ = file.Write(pkt) })
+	s.direct.Store(&masqueAttachment{file: file, mux: mux, owner: e, filter: filter})
 	s.workers.Go(func() {
 		defer s.network.Close()
+		defer filter.Close()
 		buf := make([]byte, 65535)
 		for s.network.ctx.Err() == nil {
 			size, err := file.Read(buf)
@@ -282,6 +287,14 @@ func (s *masqueSession) attachAndroid(e *VpnEngine, file *os.File) *TunnelMux {
 				return
 			}
 			if size == 0 {
+				continue
+			}
+			if reply, drop := filter.Uplink(buf[:size]); drop {
+				if len(reply) > 0 {
+					if _, err = file.Write(reply); err != nil {
+						return
+					}
+				}
 				continue
 			}
 			reply, err := s.ipConn.WritePacket(buf[:size])
