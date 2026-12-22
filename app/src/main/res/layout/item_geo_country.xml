@@ -1,0 +1,67 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:orientation="vertical">
+
+    <LinearLayout
+        style="@style/Widget.Vegsh.Settings.Row"
+        android:minHeight="66dp">
+
+        <TextView
+            android:id="@+id/tvGeoFlag"
+            android:layout_width="40dp"
+            android:layout_height="wrap_content"
+            android:importantForAccessibility="no"
+            android:textColor="@color/text_primary"
+            android:textSize="22sp" />
+
+        <LinearLayout
+            style="@style/Widget.Vegsh.Settings.RowText"
+            android:layout_marginEnd="6dp">
+
+            <TextView
+                android:id="@+id/tvGeoName"
+                style="@style/Widget.Vegsh.Settings.Title"
+                android:textSize="15sp"
+                android:textStyle="normal" />
+
+            <TextView
+                android:id="@+id/tvGeoStatus"
+                style="@style/Widget.Vegsh.Settings.Summary" />
+        </LinearLayout>
+
+        <FrameLayout
+            android:layout_width="48dp"
+            android:layout_height="48dp"
+            android:layout_marginEnd="6dp">
+
+            <ImageButton
+                android:id="@+id/btnGeoDownload"
+                android:layout_width="48dp"
+                android:layout_height="48dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:src="@drawable/ic_geo_download" />
+
+            <com.google.android.material.progressindicator.CircularProgressIndicator
+                android:id="@+id/pbGeo"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_gravity="center"
+                android:indeterminate="true"
+                android:visibility="gone"
+                app:indicatorSize="22dp"
+                app:trackThickness="2dp" />
+        </FrameLayout>
+
+        <com.google.android.material.materialswitch.MaterialSwitch
+            android:id="@+id/swGeo"
+            style="@style/Widget.Vegsh.Settings.Switch" />
+    </LinearLayout>
+
+    <View
+        style="@style/Widget.Vegsh.Settings.Divider"
+        android:layout_marginTop="0dp"
+        android:layout_marginBottom="0dp" />
+</LinearLayout>

@@ -32,7 +32,11 @@ data class VpnRuntimeSnapshot(
     val rxSpeedBps: Long = 0L,
     val txSpeedBps: Long = 0L,
     val connectedSinceMs: Long = 0L,
-    val errorDetail: String = ""
+    val errorDetail: String = "",
+    /** Latest answer of the in-tunnel connectivity check; null while unknown. */
+    val reachable: Boolean? = null,
+    /** This tunnel was established with the ad filtering DNS servers. */
+    val dnsFilterAttached: Boolean = false
 ) {
     val hasActiveWarp: Boolean
         get() = state == ConnectionState.CONNECTED && activeWarpEndpoint.isNotBlank()
@@ -40,6 +44,19 @@ data class VpnRuntimeSnapshot(
     val allowsTemporaryWarp: Boolean
         get() = state == ConnectionState.DISCONNECTED || state == ConnectionState.ERROR ||
             (state == ConnectionState.CONNECTED && mode == ProxyMode.VPNGATE_DIRECT)
+}
+
+/** Colour of the status dot on the home page. */
+enum class ConnectivityDot { GRAY, GREEN, RED }
+
+/** Gray without a tunnel (or before the first answer); any failed check is red. */
+fun connectivityDot(snapshot: VpnRuntimeSnapshot): ConnectivityDot = when {
+    snapshot.state != ConnectionState.CONNECTED -> ConnectivityDot.GRAY
+    else -> when (snapshot.reachable) {
+        true -> ConnectivityDot.GREEN
+        false -> ConnectivityDot.RED
+        null -> ConnectivityDot.GRAY
+    }
 }
 
 object VpnRuntimeState {

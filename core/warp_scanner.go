@@ -726,7 +726,7 @@ func (req *WarpScanRequest) verifyEndpoint(ctx context.Context, cand warpCandida
 		if err != nil {
 			return false
 		}
-		if !target.stock || targetIP != defaultGoogle204FallbackIP {
+		if !target.stock || targetIP != defaultConnectivityFallbackIP {
 			hint.CompareAndSwap(nil, &targetIP)
 		}
 	}

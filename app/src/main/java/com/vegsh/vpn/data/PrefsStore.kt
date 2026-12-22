@@ -133,15 +133,14 @@ class PrefsStore(context: Context) {
 
     fun activeConnectivityUrl(): String? = if (isConnectivityCheckEnabled()) getConnectivityUrl() else null
 
-    // The running VPN sees changes without reconnecting or polling preferences.
-    fun connectivityChanges(): Flow<String?> = callbackFlow<String?> {
+    // The home page status dot probes this URL whether or not the connect-time
+    // check is enabled. A new URL applies without reconnecting.
+    fun connectivityUrlChanges(): Flow<String> = callbackFlow {
         val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-            if (key == KEY_CONNECTIVITY_CHECK || key == KEY_CONNECTIVITY_URL || key == null) {
-                trySend(activeConnectivityUrl())
-            }
+            if (key == KEY_CONNECTIVITY_URL || key == null) trySend(getConnectivityUrl())
         }
         prefs.registerOnSharedPreferenceChangeListener(listener)
-        trySend(activeConnectivityUrl())
+        trySend(getConnectivityUrl())
         awaitClose { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
     }.conflate().distinctUntilChanged()
 
@@ -318,6 +317,31 @@ class PrefsStore(context: Context) {
         prefs.edit().putBoolean(KEY_LAN_PROXY_ENABLED, enabled).apply()
     }
 
+    fun isAdBlockEnabled(): Boolean = prefs.getBoolean(KEY_AD_BLOCK_ENABLED, false)
+
+    fun setAdBlockEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_AD_BLOCK_ENABLED, enabled).apply()
+    }
+
+    /** Upper case codes of the countries whose traffic bypasses the tunnel. */
+    fun getDirectCountries(): Set<String> =
+        prefs.getStringSet(KEY_DIRECT_COUNTRIES, emptySet())?.toSet() ?: emptySet()
+
+    // Called by the page and by finishing downloads.
+    fun setDirectCountry(code: String, enabled: Boolean) = synchronized(PrefsStore::class.java) {
+        val codes = getDirectCountries().let { if (enabled) it + code else it - code }
+        prefs.edit().putStringSet(KEY_DIRECT_COUNTRIES, codes).apply()
+    }
+
+    fun directCountryChanges(): Flow<Set<String>> = callbackFlow {
+        val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+            if (key == KEY_DIRECT_COUNTRIES || key == null) trySend(getDirectCountries())
+        }
+        prefs.registerOnSharedPreferenceChangeListener(listener)
+        trySend(getDirectCountries())
+        awaitClose { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
+    }.conflate().distinctUntilChanged()
+
     fun getLanProxyPort(): Int {
         val p = prefs.getInt(KEY_LAN_PROXY_PORT, DEFAULT_LAN_PROXY_PORT)
         return if (p in 1024..65535) p else DEFAULT_LAN_PROXY_PORT
@@ -354,5 +378,7 @@ class PrefsStore(context: Context) {
         private const val KEY_CHECKED_PACKAGES = "checked_packages"
         private const val KEY_LAN_PROXY_ENABLED = "lan_proxy_enabled"
         private const val KEY_LAN_PROXY_PORT = "lan_proxy_port"
+        private const val KEY_AD_BLOCK_ENABLED = "ad_block_enabled"
+        private const val KEY_DIRECT_COUNTRIES = "direct_countries"
     }
 }

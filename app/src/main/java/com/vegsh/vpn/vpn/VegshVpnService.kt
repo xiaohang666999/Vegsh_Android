@@ -13,6 +13,8 @@ import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import com.vegsh.vpn.R
 import com.vegsh.vpn.core.NativeVpnCore
+import com.vegsh.vpn.data.AdBlockRules
+import com.vegsh.vpn.data.GeoRules
 import com.vegsh.vpn.data.AttachProtonRequest
 import com.vegsh.vpn.data.ChainConnectRequest
 import com.vegsh.vpn.data.ChainProtonRequest
@@ -45,16 +47,18 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.yield
 import java.util.concurrent.atomic.AtomicLong
 
 class VegshVpnService : VpnService() {
@@ -69,7 +73,16 @@ class VegshVpnService : VpnService() {
     private var statsJob: Job? = null
 
     @Volatile
-    private var healthMonitorJob: Job? = null
+    private var connectivityJob: Job? = null
+
+    // Set while building the TUN interface of the current attempt: true when
+    // Android was given the virtual resolvers, so lookups pass through the core.
+    @Volatile
+    private var dnsFilterAttached = false
+
+    private val physicalNetwork by lazy {
+        PhysicalNetwork(this) { servers, hasIPv6 -> NativeVpnCore.setGeoNetworkSafe(servers, hasIPv6) }
+    }
 
     @Volatile
     private var connectJob: Job? = null
@@ -87,6 +100,7 @@ class VegshVpnService : VpnService() {
         store = PrefsStore(this)
         warpRepo = WarpRepository(store)
         createNotificationChannel()
+        physicalNetwork.start()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -101,10 +115,20 @@ class VegshVpnService : VpnService() {
                     syncLanProxyState()
                 }
             }
-            ACTION_REFRESH_AND_SWITCH, ACTION_START, null -> {
+            ACTION_SYNC_AD_BLOCK -> {
+                serviceScope.launch {
+                    syncAdBlockRules()
+                }
+            }
+            ACTION_SYNC_GEO_ROUTE -> {
+                serviceScope.launch {
+                    syncGeoRoute()
+                }
+            }
+            ACTION_START, null -> {
                 lastMasqueRetryMs = 0L
                 beginConnection(
-                    refresh = intent?.action == ACTION_REFRESH_AND_SWITCH,
+                    refresh = false,
                     requireFresh = intent?.getBooleanExtra(EXTRA_FRESH_WARP, false) == true
                 )
             }
@@ -115,12 +139,11 @@ class VegshVpnService : VpnService() {
     private fun beginConnection(refresh: Boolean, requireFresh: Boolean) {
         val epoch = connectionEpoch.incrementAndGet()
         val failedHop = activeHop
-        cancelHealthAlertNotification()
         startForegroundCompat(if (refresh) "正在刷新并切换节点…" else "正在连接…")
         val previous = connectJob
         previous?.cancel()
         statsJob?.cancel()
-        healthMonitorJob?.cancel()
+        connectivityJob?.cancel()
         connectJob = serviceScope.launch {
             // Let the old attempt finish its native cleanup before probing the new peer.
             if (previous != null && !previous.isCompleted && isCurrentEpoch(epoch)) {
@@ -834,7 +857,7 @@ class VegshVpnService : VpnService() {
             }
         }
 
-        for (dns in dnsServers) {
+        for (dns in tunnelDnsServers(dnsServers)) {
             try {
                 builder.addDnsServer(dns)
             } catch (_: Throwable) {
@@ -847,6 +870,36 @@ class VegshVpnService : VpnService() {
 
         applyPerAppRules(builder)
         return builder
+    }
+
+    // With ad blocking or regional routing on, Android gets virtual resolvers, so
+    // that lookups stay on port 53 where the native core can see them. The core
+    // answers blocked and regional names itself and forwards every other query.
+    private fun tunnelDnsServers(upstream: List<String>): List<String> {
+        val blocking = store.isAdBlockEnabled() && AdBlockRules.load(this) > 0
+        if (!blocking) NativeVpnCore.loadAdBlockRulesSafe("")
+        val routing = syncGeoRoute()
+        dnsFilterAttached = blocking || routing
+        if (!dnsFilterAttached) {
+            NativeVpnCore.setAdBlockDnsSafe(emptyList())
+            return upstream
+        }
+        NativeVpnCore.setAdBlockDnsSafe(upstream)
+        return AdBlockRules.FILTER_DNS.take(upstream.size)
+    }
+
+    // Address rules also apply to a tunnel that is already running.
+    private fun syncGeoRoute(): Boolean {
+        physicalNetwork.refresh()
+        return GeoRules.apply(this, store.getDirectCountries())
+    }
+
+    // Only a tunnel that already filters can switch live. Otherwise the new
+    // setting applies from the next connection.
+    private fun syncAdBlockRules() {
+        if (!VpnRuntimeState.snapshot.value.dnsFilterAttached) return
+        if (store.isAdBlockEnabled()) AdBlockRules.load(this)
+        else NativeVpnCore.loadAdBlockRulesSafe("")
     }
 
     private fun applyPerAppRules(builder: Builder) {
@@ -904,7 +957,6 @@ class VegshVpnService : VpnService() {
         customStatusMessage: String? = null
     ) {
         if (!isCurrentEpoch(epoch)) return
-        cancelHealthAlertNotification()
         activeHop = hop
         val warpEndpoint = hop?.endpoint.orEmpty()
         val now = System.currentTimeMillis()
@@ -919,18 +971,21 @@ class VegshVpnService : VpnService() {
                 activeMasqueTransport = hop?.transport.orEmpty(),
                 activeExitNode = exitNode,
                 assignedIp = assignedIp,
-                connectedSinceMs = now
+                connectedSinceMs = now,
+                dnsFilterAttached = dnsFilterAttached
             )
         }
         updateNotification("${customStatusMessage ?: mode.protocolDesc} · $exitNode")
         serviceScope.launch {
             if (isCurrentEpoch(epoch)) {
                 syncLanProxyState()
+                // The ad block and routing settings may have changed while connecting.
+                syncAdBlockRules()
+                syncGeoRoute()
             }
         }
         startStatsPolling(epoch)
-        val entry = if (hop != null && hop.transport.isNotBlank()) "$warpEndpoint · ${hop.transport}" else warpEndpoint
-        startHealthMonitor(epoch, entry, exitNode)
+        startConnectivityMonitor(epoch)
     }
 
     private fun syncLanProxyState() {
@@ -943,49 +998,40 @@ class VegshVpnService : VpnService() {
         }
     }
 
-    private fun startHealthMonitor(epoch: Long, warpEndpoint: String, exitNode: String) {
-        healthMonitorJob?.cancel()
-        healthMonitorJob = serviceScope.launch {
-            val node = warpEndpoint.ifBlank { exitNode }.ifBlank { "当前节点" }
-            var initialized = false
-            store.connectivityChanges().onEach {
-                // Unblock any old JNI read before collectLatest waits for it to finish.
-                if (initialized && isCurrentEpoch(epoch)) NativeVpnCore.cancelActivePing()
-            }.collectLatest settings@{ url ->
-                if (!isCurrentEpoch(epoch)) return@settings
-                var checkNow = initialized
-                initialized = true
-                cancelHealthAlertNotification()
-                if (url == null) return@settings
-                var alerted = false
-                fun stillCurrent() = isCurrentEpoch(epoch) && store.activeConnectivityUrl() == url
-                VpnRuntimeState.uiInForeground.collectLatest { foreground ->
-                    while (currentCoroutineContext().isActive && stillCurrent()) {
-                        // Applying a new URL takes effect on this tunnel without reconnecting.
-                        if (checkNow) yield() else delay(if (foreground) 5_000L else 30_000L)
-                        checkNow = false
-                        currentCoroutineContext().ensureActive()
-                        if (!stillCurrent()) break
-                        val first = NativeVpnCore.pingActiveConnectivityParsed(url, 4500)
-                        currentCoroutineContext().ensureActive()
-                        if (!stillCurrent()) break
-                        if (first.ok) {
-                            if (alerted) cancelHealthAlertNotification()
-                            alerted = false
-                            continue
-                        }
-                        if (alerted) continue
-                        delay(1000L)
-                        if (!stillCurrent()) break
-                        val second = NativeVpnCore.pingActiveConnectivityParsed(url, 4000)
-                        currentCoroutineContext().ensureActive()
-                        if (!second.ok && stillCurrent()) {
-                            alerted = true
-                            showNodeUnreachableAlert(node)
-                        }
-                    }
+    // Drives the status dot on the home page. It pings only while that page is
+    // visible and does not depend on the connectivity check switch.
+    private fun startConnectivityMonitor(epoch: Long) {
+        connectivityJob?.cancel()
+        connectivityJob = serviceScope.launch {
+            combine(store.connectivityUrlChanges(), VpnRuntimeState.trafficVisible) { url, visible ->
+                url.takeIf { visible }
+            }.distinctUntilChanged().collectLatest { url ->
+                publishReachable(epoch, null)
+                if (url == null) return@collectLatest
+                while (isCurrentEpoch(epoch)) {
+                    val startedAt = SystemClock.elapsedRealtime()
+                    publishReachable(epoch, probeConnectivity(url))
+                    delay(PING_INTERVAL_MS - (SystemClock.elapsedRealtime() - startedAt))
                 }
             }
+        }
+    }
+
+    // Cancelling the caller aborts the blocking native probe at once.
+    private suspend fun probeConnectivity(url: String): Boolean = coroutineScope {
+        val probe = async { NativeVpnCore.pingActiveConnectivityParsed(url, PING_TIMEOUT_MS).ok }
+        try {
+            probe.await()
+        } catch (e: CancellationException) {
+            NativeVpnCore.cancelActivePing()
+            throw e
+        }
+    }
+
+    private fun publishReachable(epoch: Long, reachable: Boolean?) {
+        VpnRuntimeState.update {
+            if (isCurrentEpoch(epoch) && it.state == ConnectionState.CONNECTED) it.copy(reachable = reachable)
+            else it
         }
     }
 
@@ -1126,8 +1172,7 @@ class VegshVpnService : VpnService() {
     private fun fail(epoch: Long, reason: String) {
         if (!isCurrentEpoch(epoch)) return
         statsJob?.cancel()
-        healthMonitorJob?.cancel()
-        cancelHealthAlertNotification()
+        connectivityJob?.cancel()
         serviceScope.launch {
             NativeVpnCore.stopLanProxySafe()
             runCatching { NativeVpnCore.stopVpn() }
@@ -1151,8 +1196,7 @@ class VegshVpnService : VpnService() {
         val stopEpoch = connectionEpoch.incrementAndGet()
         connectJob?.cancel()
         statsJob?.cancel()
-        healthMonitorJob?.cancel()
-        cancelHealthAlertNotification()
+        connectivityJob?.cancel()
 
         // Immediately reflect DISCONNECTED in UI so the button is responsive right away
         VpnRuntimeState.update {
@@ -1186,9 +1230,9 @@ class VegshVpnService : VpnService() {
     override fun onDestroy() {
         connectionEpoch.incrementAndGet()
         statsJob?.cancel()
-        healthMonitorJob?.cancel()
+        connectivityJob?.cancel()
         connectJob?.cancel()
-        cancelHealthAlertNotification()
+        physicalNetwork.stop()
         // Never block Main Thread on destroy
         Thread {
             NativeVpnCore.stopLanProxySafe()
@@ -1210,46 +1254,9 @@ class VegshVpnService : VpnService() {
             }
             nm.createNotificationChannel(ch)
 
-            val alertCh = NotificationChannel(
-                CHANNEL_ALERT_ID,
-                "Vegsh 节点异常提醒",
-                NotificationManager.IMPORTANCE_DEFAULT
-            ).apply {
-                description = "VPN 节点不可用时提醒"
-            }
-            nm.createNotificationChannel(alertCh)
+            // Upgraded installs still list the unused alert channel.
+            nm.deleteNotificationChannel(LEGACY_ALERT_CHANNEL_ID)
         }
-    }
-
-    private fun showNodeUnreachableAlert(nodeDisplay: String) {
-        val openIntent = PendingIntent.getActivity(
-            this, 10,
-            Intent(this, MainActivity::class.java),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
-        val refreshSwitchIntent = PendingIntent.getService(
-            this, 11,
-            Intent(this, VegshVpnService::class.java).apply {
-                action = ACTION_REFRESH_AND_SWITCH
-            },
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
-        val notif = NotificationCompat.Builder(this, CHANNEL_ALERT_ID)
-            .setSmallIcon(R.drawable.ic_vpn_key)
-            .setContentTitle("当前节点可能无法使用")
-            .setContentText("节点 $nodeDisplay 连通性测试失败")
-            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
-            .setAutoCancel(true)
-            .setContentIntent(openIntent)
-            .addAction(0, "刷新并切换", refreshSwitchIntent)
-            .build()
-        val nm = getSystemService(NotificationManager::class.java)
-        runCatching { nm.notify(ALERT_NOTIF_ID, notif) }
-    }
-
-    private fun cancelHealthAlertNotification() {
-        val nm = getSystemService(NotificationManager::class.java)
-        runCatching { nm.cancel(ALERT_NOTIF_ID) }
     }
 
     private fun buildNotification(text: String): Notification {
@@ -1292,10 +1299,12 @@ class VegshVpnService : VpnService() {
         const val ACTION_START = "com.vegsh.vpn.ACTION_START"
         const val ACTION_STOP = "com.vegsh.vpn.ACTION_STOP"
         const val ACTION_SYNC_LAN_PROXY = "com.vegsh.vpn.ACTION_SYNC_LAN_PROXY"
-        const val ACTION_REFRESH_AND_SWITCH = "com.vegsh.vpn.ACTION_REFRESH_AND_SWITCH"
+        const val ACTION_SYNC_AD_BLOCK = "com.vegsh.vpn.ACTION_SYNC_AD_BLOCK"
+        const val ACTION_SYNC_GEO_ROUTE = "com.vegsh.vpn.ACTION_SYNC_GEO_ROUTE"
         private const val CHANNEL_ID = "vegsh_vpn_channel"
-        private const val CHANNEL_ALERT_ID = "vegsh_vpn_alert_channel"
+        private const val LEGACY_ALERT_CHANNEL_ID = "vegsh_vpn_alert_channel"
         private const val NOTIF_ID = 1001
-        private const val ALERT_NOTIF_ID = 1002
+        private const val PING_TIMEOUT_MS = 5000
+        private const val PING_INTERVAL_MS = 5000L
     }
 }

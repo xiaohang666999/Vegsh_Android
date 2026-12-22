@@ -107,7 +107,9 @@ data class EngineStats(
     val assignedIp: String = "",
     val rxBytes: Long = 0L,
     val txBytes: Long = 0L,
-    val lastError: String = ""
+    val lastError: String = "",
+    /** DNS requests refused by ad blocking on this connection. */
+    val adBlocked: Long = 0L
 )
 
 data class VpnGateNode(
@@ -143,6 +145,13 @@ data class VpnGateNode(
             ispLabel.contains("家宽") || ispLabel.contains("家庭宽带") ||
             ispLabel.contains("光宽带") || ispLabel.contains("住宅宽带")
 }
+
+/** A download made by the native core; [noTunnel] means there is no connected VPN. */
+data class TunnelDownload(
+    val noTunnel: Boolean = false,
+    val status: Int = 0,
+    val error: String? = null
+)
 
 data class ActivePingResponse(
     val ok: Boolean = false,

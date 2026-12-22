@@ -3,13 +3,18 @@ package com.vegsh.vpn.ui
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.view.isVisible
 import androidx.fragment.app.Fragment
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import com.vegsh.vpn.R
 import com.vegsh.vpn.data.PrefsStore
 import com.vegsh.vpn.data.UpdateChecker
@@ -18,8 +23,11 @@ import com.vegsh.vpn.data.WarpTransportProtocol
 import com.vegsh.vpn.data.usesWarpNodes
 import com.vegsh.vpn.databinding.ActivityMainBinding
 import com.vegsh.vpn.vpn.ConnectionState
+import com.vegsh.vpn.vpn.ConnectivityDot
 import com.vegsh.vpn.vpn.VegshVpnService
 import com.vegsh.vpn.vpn.VpnRuntimeState
+import com.vegsh.vpn.vpn.connectivityDot
+import kotlinx.coroutines.launch
 
 class MainActivity : AppCompatActivity() {
 
@@ -28,6 +36,7 @@ class MainActivity : AppCompatActivity() {
         private set
 
     private var waitingForFreshWarp = false
+    private var isHomeShown = false
 
     private val vpnPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -57,6 +66,14 @@ class MainActivity : AppCompatActivity() {
 
         if (savedInstanceState == null) {
             switchFragment(HomeFragment(), "Vegsh", null)
+        } else {
+            isHomeShown = supportFragmentManager.findFragmentById(R.id.fragmentContainer) is HomeFragment
+        }
+
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                VpnRuntimeState.snapshot.collect { renderConnectivityDot() }
+            }
         }
 
         binding.bottomNav.setOnItemSelectedListener { item ->
@@ -79,7 +96,7 @@ class MainActivity : AppCompatActivity() {
                     true
                 }
                 R.id.nav_about -> {
-                    switchFragment(AboutFragment(), "设置", null)
+                    switchFragment(SettingsFragment(), "设置", null)
                     true
                 }
                 else -> false
@@ -120,6 +137,24 @@ class MainActivity : AppCompatActivity() {
         supportFragmentManager.beginTransaction()
             .replace(R.id.fragmentContainer, fragment)
             .commit()
+        isHomeShown = fragment is HomeFragment
+        renderConnectivityDot()
+    }
+
+    // Top right of the home page: green reachable, red failing, gray offline.
+    private fun renderConnectivityDot() {
+        val dot = binding.dotConnectivity
+        dot.isVisible = isHomeShown
+        if (!isHomeShown) return
+        val snapshot = VpnRuntimeState.snapshot.value
+        val (color, description) = when (connectivityDot(snapshot)) {
+            ConnectivityDot.GREEN -> R.color.accent_primary to "连通状态：已连通"
+            ConnectivityDot.RED -> R.color.accent_danger to "连通状态：无法连通"
+            ConnectivityDot.GRAY -> R.color.text_muted to
+                if (snapshot.state == ConnectionState.CONNECTED) "连通状态：检测中" else "连通状态：未连接"
+        }
+        dot.backgroundTintList = ColorStateList.valueOf(ContextCompat.getColor(this, color))
+        dot.contentDescription = description
     }
 
     fun navigateToHome() {

@@ -1,0 +1,95 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:orientation="vertical">
+
+    <TextView
+        style="@style/Widget.Vegsh.Settings.SectionHeader"
+        android:layout_marginStart="0dp"
+        android:layout_marginTop="4dp"
+        android:text="国家/地区" />
+
+    <TextView
+        style="@style/Widget.Vegsh.Settings.Title"
+        android:text="GeoSite"
+        android:textSize="16sp" />
+
+    <TextView
+        android:id="@+id/tvGeoSiteUpdated"
+        style="@style/Widget.Vegsh.Settings.Summary" />
+
+    <com.google.android.material.button.MaterialButton
+        android:id="@+id/btnGeoUpdate"
+        style="@style/Widget.Material3.Button.TonalButton.Icon"
+        android:layout_width="wrap_content"
+        android:layout_height="48dp"
+        android:layout_marginTop="8dp"
+        android:text="更新地理数据"
+        app:cornerRadius="12dp"
+        app:icon="@drawable/ic_geo_refresh" />
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="10dp"
+        android:orientation="horizontal">
+
+        <ImageView
+            android:layout_width="16dp"
+            android:layout_height="16dp"
+            android:layout_marginTop="2dp"
+            android:layout_marginEnd="8dp"
+            android:importantForAccessibility="no"
+            android:src="@drawable/ic_geo_info" />
+
+        <TextView
+            style="@style/Widget.Vegsh.Settings.Summary"
+            android:layout_width="0dp"
+            android:layout_marginTop="0dp"
+            android:layout_weight="1"
+            android:lineSpacingExtra="3dp"
+            android:text="匹配这些国家／地区的流量不经过 VPN 隧道，也不经过本机 HTTP 与 SOCKS5 代理的隧道出口，直接使用当前网络。查询的域名可能对当前网络的 DNS 服务商可见；使用加密 DNS 的应用仅按 IP 地址分流。域名规则覆盖中国、俄罗斯、伊朗和土库曼斯坦，其他地区按 IP 地址分流。" />
+    </LinearLayout>
+
+    <TextView
+        android:id="@+id/tvGeoWarning"
+        style="@style/Widget.Vegsh.Settings.Summary"
+        android:layout_marginTop="8dp"
+        android:text="系统已开启“专用 DNS”（指定主机名），域名规则不会生效，仅按 IP 地址分流。请在系统网络设置中改为“自动”。"
+        android:textColor="@color/accent_amber"
+        android:visibility="gone" />
+
+    <View
+        style="@style/Widget.Vegsh.Settings.Divider"
+        android:layout_marginTop="14dp" />
+
+    <com.google.android.material.textfield.TextInputLayout
+        style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="10dp"
+        android:layout_marginBottom="6dp"
+        app:boxBackgroundColor="@color/bg_surface_elevated"
+        app:boxCornerRadiusBottomEnd="12dp"
+        app:boxCornerRadiusBottomStart="12dp"
+        app:boxCornerRadiusTopEnd="12dp"
+        app:boxCornerRadiusTopStart="12dp"
+        app:hintEnabled="false"
+        app:startIconDrawable="@drawable/ic_geo_search"
+        app:startIconTint="@color/text_secondary">
+
+        <com.google.android.material.textfield.TextInputEditText
+            android:id="@+id/etGeoSearch"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:hint="搜索国家/地区"
+            android:imeOptions="actionSearch|flagNoExtractUi"
+            android:importantForAutofill="no"
+            android:inputType="text"
+            android:textColor="@color/text_primary"
+            android:textColorHint="@color/text_secondary"
+            android:textSize="14sp" />
+    </com.google.android.material.textfield.TextInputLayout>
+</LinearLayout>

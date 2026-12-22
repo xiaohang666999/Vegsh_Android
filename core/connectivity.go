@@ -18,8 +18,8 @@ import (
 
 // Kept as the default for requests from existing clients. An invalid custom
 // address is an error, never permission to contact a different site.
-const defaultConnectivityURL = "https://www.google.com/generate_204"
-const defaultGoogle204FallbackIP = "142.250.196.132"
+const defaultConnectivityURL = "http://cp.cloudflare.com/generate_204"
+const defaultConnectivityFallbackIP = "104.16.132.229"
 
 var errConnectivityURL = errors.New("连通性测试网址无效，请使用 HTTP 或 HTTPS 网址")
 
@@ -94,9 +94,19 @@ func parseConnectivityURL(raw string) (*connectivityTarget, error) {
 	return &connectivityTarget{host: host, port: port, secure: u.Scheme == "https", stock: raw == defaultConnectivityURL, request: wire.Bytes()}, nil
 }
 
+// resolve keeps node verification working when only DNS misbehaves: the default
+// URL falls back to a fixed Cloudflare address.
+func (t *connectivityTarget) resolve(ctx context.Context, resolver *net.Resolver) (string, error) {
+	ip, err := t.lookup(ctx, resolver)
+	if err != nil && t.stock && resolver != nil && ctx.Err() == nil {
+		return defaultConnectivityFallbackIP, nil
+	}
+	return ip, err
+}
+
 // The caller chooses a resolver on the actual route, not the Android default
 // network. Some inner tunnels are IPv4-only, so prefer an A record.
-func (t *connectivityTarget) resolve(ctx context.Context, resolver *net.Resolver) (string, error) {
+func (t *connectivityTarget) lookup(ctx context.Context, resolver *net.Resolver) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -127,11 +137,9 @@ func (t *connectivityTarget) resolve(ctx context.Context, resolver *net.Resolver
 			}
 		}
 	}
+	// The default URL sticks to IPv4; resolve() supplies its fallback.
 	if v6 != "" && !t.stock {
 		return v6, nil
-	}
-	if t.stock {
-		return defaultGoogle204FallbackIP, nil
 	}
 	return "", errors.New("无法解析连通性测试网址")
 }

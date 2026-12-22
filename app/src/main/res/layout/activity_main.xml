@@ -13,7 +13,19 @@
         android:background="@color/bg_primary"
         app:title="@string/app_name"
         app:titleTextColor="@color/text_primary"
-        app:subtitleTextColor="@color/text_secondary" />
+        app:subtitleTextColor="@color/text_secondary">
+
+        <!-- Connectivity status of the home page; colour is set in MainActivity. -->
+        <View
+            android:id="@+id/dotConnectivity"
+            android:layout_width="12dp"
+            android:layout_height="12dp"
+            android:layout_gravity="end|center_vertical"
+            android:layout_marginEnd="20dp"
+            android:background="@drawable/bg_status_dot"
+            android:importantForAccessibility="yes"
+            android:visibility="gone" />
+    </com.google.android.material.appbar.MaterialToolbar>
 
     <FrameLayout
         android:id="@+id/fragmentContainer"
