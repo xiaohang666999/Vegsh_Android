@@ -53,7 +53,7 @@ class VpnGateRepository(
 
             if (!snap.allowsTemporaryWarp) return@withContext switchingError()
             val protocol = store.getWarpProtocol()
-            if (protocol == WarpTransportProtocol.MASQUE) {
+            if (protocol.isMasque) {
                 return@withContext routeResult {
                     val resp = warpRepo.withTemporaryMasque { config ->
                         NativeVpnCore.fetchVpnGateNodesParsed(
@@ -84,7 +84,7 @@ class VpnGateRepository(
                     }
                     if (isEmpty()) {
                         add("162.159.192.1:2408")
-                        add("8.35.211.10:2408")
+                        add("162.159.193.10:2408")
                     }
                 }
 
@@ -94,7 +94,7 @@ class VpnGateRepository(
                     val req = VpnGateFetchRequest(
                         useWarp = true,
                         preferActiveTunnel = false,
-                        warpConfig = account.forRequest(ep),
+                        warpConfig = account.forRequest(ep, protocol),
                         probeJpNodes = probeJpNodes,
                         timeoutSec = 35
                     )
@@ -176,7 +176,7 @@ class VpnGateRepository(
         val snap = VpnRuntimeState.snapshot.value
         if (!snap.hasActiveWarp && !snap.allowsTemporaryWarp) return@withContext switchingError()
         val protocol = store.getWarpProtocol()
-        val temporaryMasque = !snap.hasActiveWarp && protocol == WarpTransportProtocol.MASQUE
+        val temporaryMasque = !snap.hasActiveWarp && protocol.isMasque
         var wgCfg: WireGuardNativeConfig? = null
         if (!snap.hasActiveWarp && !temporaryMasque) {
             val acc = store.getWarpAccount() ?: warpRepo.registerAccount().getOrNull()
@@ -186,7 +186,7 @@ class VpnGateRepository(
                 } else {
                     null
                 } ?: store.getWarpNodes(protocol).minByOrNull { it.rttMs }?.address ?: "162.159.192.1:2408"
-                wgCfg = acc.forRequest(ep)
+                wgCfg = acc.forRequest(ep, protocol)
             }
         }
 

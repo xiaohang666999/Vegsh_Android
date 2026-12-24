@@ -8,8 +8,8 @@ import com.vegsh.vpn.data.PrefsStore
 import com.vegsh.vpn.databinding.SettingsSectionConnectivityBinding
 
 /**
- * The connect-time node check switch and the test URL. The home page status dot
- * uses the same URL and ignores the switch.
+ * The connectivity test switch for WARP node refreshes, and the test URL. The
+ * home page status dot uses the same URL and ignores the switch.
  */
 class ConnectivitySection(
     private val binding: SettingsSectionConnectivityBinding,

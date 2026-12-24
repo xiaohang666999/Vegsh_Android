@@ -27,8 +27,8 @@ type muxFlowKey struct {
 
 // extractMuxFlowKey extracts the 4-tuple (proto, remoteIP, remotePort, localPort)
 // for IPv4/IPv6 TCP & UDP packets so internal netstack traffic (LAN proxy &
-// active-tunnel health checks) can safely share the active VPN tunnel
-// alongside Android's system TUN with zero port/key collisions.
+// active-tunnel health checks) can share the active VPN tunnel with Android's
+// system TUN without port or key collisions.
 func extractMuxFlowKey(pkt []byte, uplink bool) (muxFlowKey, bool) {
 	if len(pkt) < 20 {
 		return muxFlowKey{}, false
@@ -93,7 +93,7 @@ func extractMuxFlowKey(pkt []byte, uplink bool) (muxFlowKey, bool) {
 type TunnelMux struct {
 	netTun   tun.Device
 	tnet     tunnelNetwork
-	resolver *net.Resolver
+	resolver hostResolver
 
 	flows       sync.Map // muxFlowKey -> int64 (last active Unix sec)
 	downlinkCh  chan []byte
@@ -137,7 +137,7 @@ func newTunnelMux(netTun tun.Device, tnet tunnelNetwork) *TunnelMux {
 	m := &TunnelMux{
 		netTun:      netTun,
 		tnet:        tnet,
-		resolver:    makeNetstackDNSResolver(tnet),
+		resolver:    newTunnelResolver(tnet, "1.1.1.1", "8.8.8.8"),
 		downlinkCh:  make(chan []byte, 256),
 		closeSignal: make(chan struct{}),
 	}
@@ -236,7 +236,7 @@ func (m *TunnelMux) StartPacketUplinkBridge(sendUplink func(pkt []byte) error) {
 }
 
 // DialContext dials a TCP/UDP address through the active VPN tunnel, resolving
-// domain names via 1.1.1.1 inside the tunnel to prevent DNS leaks.
+// domain names inside the tunnel to prevent DNS leaks.
 func (m *TunnelMux) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
 	if m == nil || m.closed.Load() {
 		return nil, errors.New("VPN 隧道未就绪")
@@ -552,5 +552,5 @@ func (e *VpnEngine) PingActiveConnectivity(rawURL string, timeoutMs int) string 
 	if err != nil {
 		return reply(-1, err)
 	}
-	return reply(target.probe(ctx, mux, ip, true))
+	return reply(target.reachable(ctx, mux, ip))
 }

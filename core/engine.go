@@ -30,15 +30,18 @@ type WireGuardConfig struct {
 	PrivateKey    string `json:"privateKey"`    // base64
 	PeerPublicKey string `json:"peerPublicKey"` // base64
 	Endpoint      string `json:"endpoint"`      // ip:port or [ipv6]:port
-	AddressV4     string `json:"addressV4"`     // e.g. 172.16.0.2
-	AddressV6     string `json:"addressV6"`     // e.g. 2606:4700:...
-	Reserved      []byte `json:"reserved"`      // 3 bytes from client_id
-	MTU           int    `json:"mtu"`           // default 1280
-	AwgEnabled    bool   `json:"awgEnabled,omitempty"`
-	AwgJc         int    `json:"awgJc,omitempty"`
-	AwgJmin       int    `json:"awgJmin,omitempty"`
-	AwgJmax       int    `json:"awgJmax,omitempty"`
-	AwgI1         string `json:"awgI1,omitempty"`
+	// Tried in order when a chain cannot open its first hop through Endpoint.
+	Alternatives []string `json:"alternatives,omitempty"`
+	AddressV4    string   `json:"addressV4"` // e.g. 172.16.0.2
+	AddressV6    string   `json:"addressV6"` // e.g. 2606:4700:...
+	Reserved     []byte   `json:"reserved"`  // 3 bytes from client_id
+	MTU          int      `json:"mtu"`       // default 1280
+	AwgEnabled   bool     `json:"awgEnabled,omitempty"`
+	AwgJc        int      `json:"awgJc,omitempty"`
+	AwgJmin      int      `json:"awgJmin,omitempty"`
+	AwgJmax      int      `json:"awgJmax,omitempty"`
+	AwgI1        string   `json:"awgI1,omitempty"`
+	AwgQuic      bool     `json:"awgQuic,omitempty"`
 }
 
 func (c WireGuardConfig) awgOptions() AwgOptions {
@@ -48,6 +51,7 @@ func (c WireGuardConfig) awgOptions() AwgOptions {
 		Jmin:    c.AwgJmin,
 		Jmax:    c.AwgJmax,
 		I1:      c.AwgI1,
+		QUIC:    c.AwgQuic,
 	}
 }
 
@@ -92,7 +96,7 @@ type VpnEngine struct {
 	masqueSess   *masqueSession
 	protonDevice *device.Device
 	wgNet        tunnelNetwork
-	ovpnTun      *tunnel.TUN
+	ovpnTun      packetTunnel // OpenVPN or SSTP
 	tunFile      *os.File
 	activeMux    *TunnelMux
 	activePing   *activeProbe
@@ -407,7 +411,7 @@ func (e *VpnEngine) StartWireGuard(tunFd int, cfg WireGuardConfig) error {
 }
 
 // PrepareChainWarpVpnGate establishes a 2-hop chained tunnel WITHOUT holding e.mu
-// across blocking network calls, so Stop() always aborts instantaneously:
+// across blocking network calls, so Stop() can abort it at any point:
 //
 //	Hop 1: Cloudflare WARP (WireGuard over gVisor userspace netstack)
 //	Hop 2: VPNGate (OpenVPN via ooni/minivpn dialed THROUGH the WARP netstack)
@@ -510,9 +514,9 @@ func (e *VpnEngine) PrepareChainWarpVpnGate(wgCfg WireGuardConfig, ovpnRaw strin
 		return "", errors.New(msg)
 	}
 
-	// Phase 1: Fast pre-check (5s) that WARP Hop-1 actually completes WireGuard handshake!
-	// Prevents hanging 25s on a dead WARP endpoint.
-	e.setPhase(myID, fmt.Sprintf("链式第1跳：验证 WARP 连通性 (%s)…", wgCfg.Endpoint))
+	// Phase 1: Wait up to 5s for the hop 1 WireGuard handshake, so that a dead
+	// WARP endpoint fails before the OpenVPN dial.
+	e.setPhase(myID, fmt.Sprintf("链式第1跳：等待 WARP 隧道就绪 (%s)…", wgCfg.Endpoint))
 	probeCtx, probeCancel := context.WithTimeout(dialCtx, 5*time.Second)
 	probeConn, probeErr := tnet.DialContext(probeCtx, "tcp", "1.1.1.1:80")
 	probeCancel()
@@ -619,6 +623,7 @@ type ChainConnectRequest struct {
 
 type ChainConnectResponse struct {
 	Masque        *MasqueConnection `json:"masque,omitempty"`
+	WarpEndpoint  string            `json:"warpEndpoint,omitempty"` // node in use as the first hop
 	AuthRejected  bool              `json:"authRejected,omitempty"`
 	OK            bool              `json:"ok"`
 	AssignedIP    string            `json:"assignedIp,omitempty"`
@@ -676,11 +681,7 @@ func (e *VpnEngine) PrepareChainWarpVpnGateAuto(reqJSON string) string {
 	e.connecting = true
 	e.mode = "chain_warp_vpngate"
 	e.endpoint = hop1Endpoint
-	if req.UseMasque {
-		e.phase = fmt.Sprintf("链式第1跳：正在建立 WARP MASQUE 隧道 (%s)…", hop1Endpoint)
-	} else {
-		e.phase = fmt.Sprintf("链式第1跳：正在建立 WARP 隧道 (%s)…", hop1Endpoint)
-	}
+	e.phase = fmt.Sprintf("链式第1跳：正在建立 WARP 隧道 (%s)…", hop1Endpoint)
 	e.lastError = ""
 	e.connectCancel = rootCancel
 	e.mu.Unlock()
@@ -711,7 +712,8 @@ func (e *VpnEngine) PrepareChainWarpVpnGateAuto(reqJSON string) string {
 	}
 
 	if req.UseMasque {
-		dialCtx, dialCancel := context.WithTimeout(rootCtx, 25*time.Second)
+		req.MasqueConfig.onDial = func(index, total int, node string) { e.setWarpHopPhase(myID, index, total, node) }
+		dialCtx, dialCancel := context.WithTimeout(rootCtx, warpHopBudget)
 		ms, merr := startMasqueNetstack(dialCtx, req.MasqueConfig, target)
 		dialCancel()
 		if merr != nil {
@@ -737,83 +739,16 @@ func (e *VpnEngine) PrepareChainWarpVpnGateAuto(reqJSON string) string {
 		e.pendingMasque = mSess
 		e.mu.Unlock()
 	} else {
-		uapi, err := buildWireGuardUAPI(req.WarpConfig)
+		var err error
+		dev, tnet, hop1Endpoint, err = e.dialWarpHop(rootCtx, myID, req.WarpConfig)
 		if err != nil {
 			cleanupPending(nil)
-			return marshalChainResp(ChainConnectResponse{Error: "WARP 配置无效: " + err.Error()})
-		}
-		localV4 := req.WarpConfig.AddressV4
-		if localV4 == "" {
-			localV4 = "172.16.0.2"
-		}
-		localAddrs := []netip.Addr{netip.MustParseAddr(localV4)}
-		if req.WarpConfig.AddressV6 != "" {
-			if a6, err := netip.ParseAddr(req.WarpConfig.AddressV6); err == nil {
-				localAddrs = append(localAddrs, a6)
-			}
-		}
-		dnsAddrs := []netip.Addr{
-			netip.MustParseAddr("1.1.1.1"),
-			netip.MustParseAddr("1.0.0.1"),
-		}
-		mtu := req.WarpConfig.MTU
-		if mtu <= 0 {
-			mtu = 1280
-		}
-
-		netTun, netObj, err := netstack.CreateNetTUN(localAddrs, dnsAddrs, mtu)
-		if err != nil {
-			cleanupPending(nil)
-			msg := "创建 WARP 网络栈失败: " + err.Error()
-			e.setFailed(myID, msg)
-			return marshalChainResp(ChainConnectResponse{Error: msg})
-		}
-		tnet = netObj
-
-		bind := NewWarpBind(conn.NewDefaultBind(), req.WarpConfig.Reserved, req.WarpConfig.awgOptions())
-		logger := device.NewLogger(device.LogLevelError, "(vegsh-chain-wg) ")
-		dev = device.NewDevice(netTun, bind, logger)
-
-		e.mu.Lock()
-		if e.attemptID != myID {
-			e.mu.Unlock()
-			cleanupPending(dev)
-			return marshalChainResp(ChainConnectResponse{Error: "连接已取消"})
-		}
-		e.pendingDev = dev
-		e.mu.Unlock()
-
-		if err := dev.IpcSet(uapi); err != nil {
-			cleanupPending(dev)
-			msg := "WARP IPC 初始化失败: " + err.Error()
-			e.setFailed(myID, msg)
-			return marshalChainResp(ChainConnectResponse{Error: msg})
-		}
-		if err := dev.Up(); err != nil {
-			cleanupPending(dev)
-			msg := "WARP 隧道启动失败: " + err.Error()
-			e.setFailed(myID, msg)
-			return marshalChainResp(ChainConnectResponse{Error: msg})
-		}
-	}
-
-	if !req.UseMasque {
-		// Phase 1: Verify WARP Hop-1 is alive (5s fast check)
-		e.setPhase(myID, fmt.Sprintf("链式第1跳：验证 WARP 连通性 (%s)…", hop1Endpoint))
-		probeCtx, probeCancel := context.WithTimeout(rootCtx, 5*time.Second)
-		probeConn, probeErr := tnet.DialContext(probeCtx, "tcp", "1.1.1.1:80")
-		probeCancel()
-		if probeErr != nil {
-			if e.isAborted(myID) || errors.Is(rootCtx.Err(), context.Canceled) {
-				cleanupPending(dev)
+			if errors.Is(err, context.Canceled) {
 				return marshalChainResp(ChainConnectResponse{Error: "连接已取消"})
 			}
-			cleanupPending(dev)
-			msg := fmt.Sprintf("第1跳 WARP 节点 (%s) 无法建立隧道，请检查网络或切换节点", hop1Endpoint)
-			e.setFailed(myID, msg)
-			return marshalChainResp(ChainConnectResponse{Error: msg})
+			e.setFailed(myID, err.Error())
+			return marshalChainResp(ChainConnectResponse{Error: err.Error()})
 		}
-		_ = probeConn.Close()
 	}
 
 	// Resolve once inside hop 1. Never retry another destination on DNS failure.
@@ -952,6 +887,7 @@ func (e *VpnEngine) PrepareChainWarpVpnGateAuto(reqJSON string) string {
 		portInt, _ := strconv.Atoi(ovpnOpts.Port)
 		return marshalChainResp(ChainConnectResponse{
 			Masque:        selectedMasque,
+			WarpEndpoint:  hop1Endpoint,
 			OK:            true,
 			AssignedIP:    assigned,
 			SelectedIndex: idx,
@@ -969,13 +905,24 @@ func (e *VpnEngine) PrepareChainWarpVpnGateAuto(reqJSON string) string {
 	return marshalChainResp(ChainConnectResponse{Error: msg, TriedCount: total})
 }
 
-// PrepareDirectVpnGate establishes a direct VPNGate OpenVPN tunnel without holding e.mu across I/O.
-func (e *VpnEngine) PrepareDirectVpnGate(ovpnRaw string) (string, error) {
+// PrepareDirectVpnGate establishes a direct VPNGate tunnel without holding e.mu
+// across I/O. It uses SSTP when sstpHost names the server, and OpenVPN otherwise.
+func (e *VpnEngine) PrepareDirectVpnGate(ovpnRaw, sstpHost string) (string, error) {
 	e.Stop()
 
 	ovpnOpts, err := ParseOpenVPNConfig(ovpnRaw)
 	if err != nil {
 		return "", fmt.Errorf("解析 VPNGate 配置失败: %w", err)
+	}
+	protocol := "OpenVPN"
+	if sstpHost != "" {
+		protocol = "SSTP"
+		if ovpnOpts.Proto != config.ProtoTCP {
+			return "", errors.New("该节点只有 UDP 端口，不支持 SSTP，请换一个 TCP 节点")
+		}
+		if ovpnOpts.Username == "" {
+			ovpnOpts.Username, ovpnOpts.Password = "vpn", "vpn"
+		}
 	}
 
 	rootCtx, rootCancel := context.WithCancel(context.Background())
@@ -1014,13 +961,17 @@ func (e *VpnEngine) PrepareDirectVpnGate(ovpnRaw string) (string, error) {
 		attemptID:      myID,
 		connectTimeout: 8 * time.Second,
 		onConnected: func() {
-			e.setPhase(myID, fmt.Sprintf("正在与 VPNGate (%s:%s) 进行 OpenVPN TLS 握手…", ovpnOpts.Remote, ovpnOpts.Port))
+			e.setPhase(myID, fmt.Sprintf("正在与 VPNGate (%s:%s) 进行 %s TLS 握手…", ovpnOpts.Remote, ovpnOpts.Port, protocol))
 		},
 		dialFn: rawDialer.DialContext,
 	}
 
-	ovpnCfg := config.NewConfig(config.WithOpenVPNOptions(ovpnOpts))
-	ovpnTun, err := tunnel.Start(dialCtx, ovpnDialer, ovpnCfg)
+	var vpnTun packetTunnel
+	if sstpHost != "" {
+		vpnTun, err = startSSTP(dialCtx, ovpnDialer, net.JoinHostPort(ovpnOpts.Remote, ovpnOpts.Port), sstpHost, ovpnOpts.Username, ovpnOpts.Password)
+	} else {
+		vpnTun, err = tunnel.Start(dialCtx, ovpnDialer, config.NewConfig(config.WithOpenVPNOptions(ovpnOpts)))
+	}
 	dialCancel()
 	if err != nil {
 		if e.isAborted(myID) || errors.Is(rootCtx.Err(), context.Canceled) {
@@ -1028,12 +979,12 @@ func (e *VpnEngine) PrepareDirectVpnGate(ovpnRaw string) (string, error) {
 			return "", errors.New("连接已取消")
 		}
 		cleanupPending()
-		msg := fmt.Sprintf("VPNGate 直连握手失败 (%v)，建议使用链式代理或更换节点", err)
+		msg := fmt.Sprintf("VPNGate %s 直连失败 (%v)，建议使用链式代理或更换节点", protocol, err)
 		e.setFailed(myID, msg)
 		return "", errors.New(msg)
 	}
 
-	assigned := extractIPString(ovpnTun.LocalAddr())
+	assigned := extractIPString(vpnTun.LocalAddr())
 	if assigned == "" {
 		assigned = "10.211.1.2"
 	}
@@ -1042,10 +993,10 @@ func (e *VpnEngine) PrepareDirectVpnGate(ovpnRaw string) (string, error) {
 	if e.attemptID != myID {
 		e.mu.Unlock()
 		rootCancel()
-		go func() { _ = ovpnTun.Close() }()
+		go func() { _ = vpnTun.Close() }()
 		return "", errors.New("连接已取消")
 	}
-	e.ovpnTun = ovpnTun
+	e.ovpnTun = vpnTun
 	e.cancel = rootCancel
 	e.connectCancel = nil
 	e.pendingConn = nil
@@ -1064,7 +1015,7 @@ func (e *VpnEngine) PrepareDirectVpnGate(ovpnRaw string) (string, error) {
 }
 
 // AttachTunToOpenVPN bridges raw Layer-3 IP packets between the Android VpnService
-// TUN file descriptor and the active minivpn OpenVPN tunnel.
+// TUN file descriptor and the active OpenVPN or SSTP tunnel.
 func (e *VpnEngine) AttachTunToOpenVPN(tunFd int) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -1162,7 +1113,9 @@ func (e *VpnEngine) AttachTunToOpenVPN(tunFd int) error {
 		for {
 			n, err := ovpnTun.Read(buf)
 			if err != nil {
-				if !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
+				if errors.Is(err, errSSTPClosed) {
+					e.handleTunnelDrop(myAttemptID, err.Error())
+				} else if !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
 					e.handleTunnelDrop(myAttemptID, "ovpn read: "+err.Error())
 				} else {
 					e.handleTunnelDrop(myAttemptID, "远端 OpenVPN 隧道已断开")

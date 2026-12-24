@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto"
+    xmlns:tools="http://schemas.android.com/tools"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:fillViewport="true">
@@ -212,49 +213,21 @@
                         android:textSize="15sp"
                         android:textStyle="bold" />
 
-                    <com.google.android.material.button.MaterialButtonToggleGroup
-                        android:id="@+id/toggleWarpProtocol"
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/btnWarpProtocol"
+                        style="@style/Widget.Material3.Button.OutlinedButton"
                         android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        app:selectionRequired="true"
-                        app:singleSelection="true">
-
-                        <com.google.android.material.button.MaterialButton
-                            android:id="@+id/btnProtoWireGuard"
-                            style="@style/Widget.Material3.Button.OutlinedButton"
-                            android:layout_width="wrap_content"
-                            android:layout_height="36dp"
-                            android:insetTop="0dp"
-                            android:insetBottom="0dp"
-                            android:minWidth="0dp"
-                            android:paddingHorizontal="11dp"
-                            android:text="WireGuard"
-                            android:textSize="12sp" />
-
-                        <com.google.android.material.button.MaterialButton
-                            android:id="@+id/btnProtoAwg"
-                            style="@style/Widget.Material3.Button.OutlinedButton"
-                            android:layout_width="wrap_content"
-                            android:layout_height="36dp"
-                            android:insetTop="0dp"
-                            android:insetBottom="0dp"
-                            android:minWidth="0dp"
-                            android:paddingHorizontal="11dp"
-                            android:text="AWG"
-                            android:textSize="12sp" />
-
-                        <com.google.android.material.button.MaterialButton
-                            android:id="@+id/btnProtoMasque"
-                            style="@style/Widget.Material3.Button.OutlinedButton"
-                            android:layout_width="wrap_content"
-                            android:layout_height="36dp"
-                            android:insetTop="0dp"
-                            android:insetBottom="0dp"
-                            android:minWidth="0dp"
-                            android:paddingHorizontal="11dp"
-                            android:text="MASQUE"
-                            android:textSize="12sp" />
-                    </com.google.android.material.button.MaterialButtonToggleGroup>
+                        android:layout_height="36dp"
+                        android:insetTop="0dp"
+                        android:insetBottom="0dp"
+                        android:minWidth="0dp"
+                        android:paddingHorizontal="11dp"
+                        android:textSize="12sp"
+                        app:icon="@drawable/ic_expand_more"
+                        app:iconGravity="end"
+                        app:iconPadding="4dp"
+                        app:iconSize="16dp"
+                        tools:text="WireGuard" />
                 </LinearLayout>
 
                 <View
@@ -306,6 +279,14 @@
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:text="仅 VPNGate 节点（OpenVPN）"
+                        android:textColor="@color/text_primary"
+                        android:textSize="13sp" />
+
+                    <com.google.android.material.radiobutton.MaterialRadioButton
+                        android:id="@+id/rbVpnGateSstp"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="仅 VPNGate 节点（SSTP，与 HTTPS 相同的 TLS 连接）"
                         android:textColor="@color/text_primary"
                         android:textSize="13sp" />
                 </RadioGroup>
@@ -517,7 +498,7 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="6dp"
-                    android:text="当前版本：v1.2.7"
+                    android:text="当前版本：v1.2.8"
                     android:textColor="@color/text_muted"
                     android:textSize="11.5sp" />
             </LinearLayout>

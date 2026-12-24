@@ -5,6 +5,10 @@ import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import java.net.Inet6Address
 import java.net.InetAddress
 
@@ -20,7 +24,19 @@ internal class PhysicalNetwork(
     private val connectivity = context.getSystemService(ConnectivityManager::class.java)
     private var registered = false
 
+    private val changes = MutableStateFlow(Link())
+
+    /** Changes with every switch of the network, so that a running check can start over. */
+    val link: StateFlow<Link> = changes.asStateFlow()
+
+    /** [generation] grows with each network; [available] is false while there is none. */
+    data class Link(val generation: Int = 0, val available: Boolean = true)
+
     private val callback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) = changes.update { Link(it.generation + 1, true) }
+
+        override fun onLost(network: Network) = changes.update { Link(it.generation + 1, false) }
+
         override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
             if (isPhysical(network)) report(linkProperties)
         }
@@ -35,6 +51,7 @@ internal class PhysicalNetwork(
         if (!registered) return
         registered = false
         runCatching { connectivity.unregisterNetworkCallback(callback) }
+        changes.value = Link()
     }
 
     /** Reports the current network at once, before a tunnel starts using it. */

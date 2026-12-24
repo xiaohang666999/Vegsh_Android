@@ -37,7 +37,6 @@ import com.vegsh.vpn.data.PrefsStore
 import com.vegsh.vpn.data.ProtonHumanVerificationChallenge
 import com.vegsh.vpn.data.WarpRepository
 import com.vegsh.vpn.data.WarpRouteHint
-import com.vegsh.vpn.data.WarpTransportProtocol
 import com.vegsh.vpn.data.WarpWebProxyRequest
 import com.vegsh.vpn.data.forRequest
 import kotlinx.coroutines.CancellationException
@@ -209,7 +208,7 @@ class ProtonVerifyDialogFragment : DialogFragment() {
         val store = PrefsStore(requireContext())
         val hint = routeHint
         if (hint == null && !requireActiveWarp) {
-            if (store.getWarpProtocol() == WarpTransportProtocol.MASQUE || requireArguments().containsKey(ARG_ROUTE_HINT)) {
+            if (store.getWarpProtocol().isMasque || requireArguments().containsKey(ARG_ROUTE_HINT)) {
                 showErrorState("缺少验证通道，请重新注册 Proton")
             } else {
                 tvSubtitle?.text = "正在加载 Proton 官方人机验证页面（直连）…"
@@ -236,9 +235,10 @@ class ProtonVerifyDialogFragment : DialogFragment() {
                             NativeVpnCore.startWarpWebProxyParsed(req.copy(masqueConfig = config))
                         }
                         else -> {
-                            check(store.getWarpProtocol() != WarpTransportProtocol.MASQUE) { "WARP 协议已变更" }
+                            val protocol = store.getWarpProtocol()
+                            check(!protocol.isMasque) { "WARP 协议已变更" }
                             val account = checkNotNull(store.getWarpAccount()) { "WARP 账号不可用" }
-                            val config = account.forRequest(checkNotNull(hint).endpoint)
+                            val config = account.forRequest(checkNotNull(hint).endpoint, protocol)
                             NativeVpnCore.startWarpWebProxyParsed(req.copy(warpConfig = config))
                         }
                     }

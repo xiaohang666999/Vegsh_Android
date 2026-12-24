@@ -20,7 +20,7 @@
 
                     <TextView
                         style="@style/Widget.Vegsh.Settings.Summary"
-                        android:text="开启后连接时验证节点。首页状态圆点始终检测下方网址" />
+                        android:text="开启后刷新 WARP 节点时验证连通性。首页状态圆点始终检测下方网址" />
                 </LinearLayout>
 
                 <com.google.android.material.materialswitch.MaterialSwitch

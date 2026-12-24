@@ -36,20 +36,20 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:fontFamily="monospace"
-                    android:text="8.35.211.10:2408"
+                    android:text="162.159.192.1:2408"
                     android:textColor="@color/text_primary"
                     android:textSize="14sp"
                     android:textStyle="bold" />
 
                 <TextView
-                    android:id="@+id/tv8xBadge"
+                    android:id="@+id/tvIpv6Badge"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginStart="6dp"
                     android:background="@color/badge_blue_bg"
                     android:paddingHorizontal="6dp"
                     android:paddingVertical="2dp"
-                    android:text="8.x"
+                    android:text="IPv6"
                     android:textColor="@color/accent_secondary"
                     android:textSize="10sp"
                     android:textStyle="bold"

@@ -50,7 +50,7 @@ func rankProtonTrials(ctx context.Context, req ChainProtonRequest, candidates []
 		trials[i] = protonTrial{node: node, sourceIndex: i}
 	}
 	if req.ServerPinned {
-		return trials // the explicit node is first, followed by its existing backups
+		return trials // the explicit node is first, followed by its backups
 	}
 	// Also applies to freshly fetched lists, which can be ordered by API score.
 	sort.SliceStable(trials, func(i, j int) bool {

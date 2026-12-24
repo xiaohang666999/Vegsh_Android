@@ -135,7 +135,7 @@ class VpnGateFragment : Fragment() {
             },
             onUseDirect = { node ->
                 store.setSelectedVpnGateNode(node)
-                store.setProxyMode(ProxyMode.VPNGATE_DIRECT)
+                if (store.getProxyMode() != ProxyMode.VPNGATE_SSTP) store.setProxyMode(ProxyMode.VPNGATE_DIRECT)
                 refreshSelectedBanner()
                 adapter.setSelected(node)
                 Toast.makeText(

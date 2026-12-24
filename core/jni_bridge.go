@@ -60,8 +60,8 @@ func VegshPrepareChainWarpVpnGate(wgCfgCStr *C.char, ovpnCStr *C.char) *C.char {
 }
 
 //export VegshPrepareDirectVpnGate
-func VegshPrepareDirectVpnGate(ovpnCStr *C.char) *C.char {
-	ip, err := globalEngine.PrepareDirectVpnGate(C.GoString(ovpnCStr))
+func VegshPrepareDirectVpnGate(ovpnCStr *C.char, sstpHostCStr *C.char) *C.char {
+	ip, err := globalEngine.PrepareDirectVpnGate(C.GoString(ovpnCStr), C.GoString(sstpHostCStr))
 	if err != nil {
 		return C.CString("ERROR:" + err.Error())
 	}
@@ -147,12 +147,6 @@ func VegshStartWarpWebProxy(reqCStr *C.char) *C.char {
 //export VegshStopWarpWebProxy
 func VegshStopWarpWebProxy(id C.longlong) {
 	StopWarpWebProxy(int64(id))
-}
-
-//export VegshProbeWarpGoogle204
-func VegshProbeWarpGoogle204(reqCStr *C.char) *C.char {
-	req := C.GoString(reqCStr)
-	return C.CString(ProbeWarpGoogle204(req))
 }
 
 //export VegshRegisterMasqueAccount

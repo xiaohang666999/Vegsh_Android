@@ -20,8 +20,6 @@ import com.vegsh.vpn.data.VpnGateFetchRequest
 import com.vegsh.vpn.data.VpnGateFetchResponse
 import com.vegsh.vpn.data.VpnGateTestProgress
 import com.vegsh.vpn.data.VpnGateTestRequest
-import com.vegsh.vpn.data.WarpGoogleProbeRequest
-import com.vegsh.vpn.data.WarpGoogleProbeResponse
 import com.vegsh.vpn.data.WarpScanProgress
 import com.vegsh.vpn.data.WarpScanRequest
 import com.vegsh.vpn.data.WarpWebProxyRequest
@@ -50,7 +48,7 @@ object NativeVpnCore {
     external fun cancelWarpScan(scanId: Long)
     external fun startWireGuard(tunFd: Int, wgConfigJson: String): String
     external fun prepareChainWarpVpnGate(wgConfigJson: String, ovpnConfig: String): String
-    external fun prepareDirectVpnGate(ovpnConfig: String): String
+    external fun prepareDirectVpnGate(ovpnConfig: String, sstpHost: String): String
     external fun attachTunToOpenVPN(tunFd: Int): String
     external fun stopVpn(): String
     private external fun getStats(includeTraffic: Boolean): String
@@ -64,7 +62,6 @@ object NativeVpnCore {
     external fun attachTunToProton(tunFd: Int, requestJson: String): String
     external fun startWarpWebProxy(requestJson: String): String
     external fun stopWarpWebProxy(id: Long)
-    external fun probeWarpGoogle204(requestJson: String): String
     external fun registerMasqueAccount(id: Long): String
     external fun cancelMasqueRegistration(id: Long)
     external fun probeMasqueGoogle204(requestJson: String): String
@@ -123,8 +120,9 @@ object NativeVpnCore {
         else Result.failure(IllegalStateException(res.removePrefix("ERROR:")))
     }
 
-    fun prepareDirectVpnGateConfig(ovpnConfig: String): Result<String> {
-        val res = prepareDirectVpnGate(ovpnConfig)
+    /** A non-empty [sstpHost] selects SSTP and names the server its certificate must match. */
+    fun prepareDirectVpnGateConfig(ovpnConfig: String, sstpHost: String): Result<String> {
+        val res = prepareDirectVpnGate(ovpnConfig, sstpHost)
         return if (res.startsWith("OK:")) Result.success(res.removePrefix("OK:"))
         else Result.failure(IllegalStateException(res.removePrefix("ERROR:")))
     }
@@ -245,19 +243,6 @@ object NativeVpnCore {
         try {
             stopWarpWebProxy(id)
         } catch (_: Throwable) {
-        }
-    }
-
-    fun probeWarpGoogle204Parsed(req: WarpGoogleProbeRequest): WarpGoogleProbeResponse {
-        if (!loaded) {
-            return WarpGoogleProbeResponse(ok = false, rttMs = -1L, error = "内置 VPN 内核未加载")
-        }
-        return try {
-            val raw = probeWarpGoogle204(gson.toJson(req))
-            gson.fromJson(raw, WarpGoogleProbeResponse::class.java)
-                ?: WarpGoogleProbeResponse(ok = false, rttMs = -1L, error = "内核返回空响应")
-        } catch (t: Throwable) {
-            WarpGoogleProbeResponse(ok = false, rttMs = -1L, error = t.message ?: "连通性检测异常")
         }
     }
 

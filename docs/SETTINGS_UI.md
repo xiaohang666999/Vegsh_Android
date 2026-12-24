@@ -44,8 +44,8 @@
 ## 约定
 
 - **样式**：只用 `res/values/styles_settings.xml` 里的样式；颜色用 `colors.xml`，不写色值。
-- **存储**：读写统一经过 `PrefsStore`，键名用小写下划线，例如 `ad_block_enabled`。默认值保持原有行为，新功能默认关闭。
+- **存储**：读写统一经过 `PrefsStore`，键名用小写下划线，例如 `ad_block_enabled`。新设置项默认关闭。
 - **开关状态**：以 `PrefsStore` 为唯一来源（样式已设置 `saveEnabled=false`）。
-- **对已连接的 VPN 生效**：调用 `context.notifyRunningVpn(ACTION_SYNC_…)`，在 `VegshVpnService.onStartCommand` 里处理；只能重连生效时，在说明文字里写明。
+- **对已连接的 VPN 生效**：调用 `context.notifyRunningVpn(ACTION_SYNC_…)`，在 `VegshVpnService.onStartCommand` 里处理；只能重连生效时，不自行弹提示：把该选项加入 `TunnelSettings` 和 `PrefsStore` 的 `TUNNEL_SETTING_KEYS`，并在 `VpnRuntimeSnapshot.needsReconnect` 中比较，底部提示条会自动显示和消失。全屏子页面需 `<include>` `view_reconnect_notice.xml` 并调用 `bindReconnectNotice`。
 - **弹窗**：分类里的 `binding.root.context` 是主题包装层，不是 Activity。需要 Activity 的流程（例如应用内更新的对话框）由 `SettingsFragment` 传入 `requireActivity()`。
 - **异步**：用 `owner.lifecycleScope`，文件与网络操作放 `Dispatchers.IO`；持续刷新放在 `repeatOnLifecycle(STARTED)` 里。

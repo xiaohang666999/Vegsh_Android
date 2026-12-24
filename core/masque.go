@@ -34,6 +34,8 @@ const (
 	masqueDefaultMTU        = 1280
 	masqueH3                = "H3/QUIC"
 	masqueH2                = "H2/TCP"
+	masqueTCPTimeout        = 6 * time.Second
+	masqueTCPKeepAlive      = 25 * time.Second
 )
 
 var errMasqueCredentials = errors.New("MASQUE 设备凭据被拒绝")
@@ -61,7 +63,13 @@ type MasqueConfig struct {
 	SNI               string         `json:"sni,omitempty"`
 	ConnectURI        string         `json:"connectUri,omitempty"`
 	UseHTTP2          bool           `json:"useHttp2,omitempty"`
-	MTU               int            `json:"mtu,omitempty"`
+	// Stealth sends the name of an ordinary site and, over TCP, the TLS
+	// handshake of Chrome in two records.
+	Stealth bool `json:"stealth,omitempty"`
+	MTU     int  `json:"mtu,omitempty"`
+
+	// Called before each endpoint is dialled.
+	onDial func(index, total int, endpoint string)
 }
 
 type MasqueRegisterResponse struct {
@@ -280,10 +288,7 @@ func prepareMasqueTLSConfig(priv *ecdsa.PrivateKey, peerPub *ecdsa.PublicKey, sn
 			return err
 		}
 		srvPub, ok := c.PublicKey.(*ecdsa.PublicKey)
-		if !ok {
-			return x509.ErrUnsupportedAlgorithm
-		}
-		if !srvPub.Equal(peerPub) {
+		if !ok || !srvPub.Equal(peerPub) {
 			return fmt.Errorf("%w：端点公钥不匹配", errMasqueCredentials)
 		}
 		return nil
@@ -408,6 +413,7 @@ func dialMasqueHTTP3(
 func dialMasqueHTTP2(
 	ctx context.Context,
 	baseTLSCfg *tls.Config,
+	stealth bool,
 	connectURI string,
 	endpointAddr string,
 ) (*masqueSession, error) {
@@ -430,22 +436,8 @@ func dialMasqueHTTP2(
 		PingTimeout:        12 * time.Second,
 		WriteByteTimeout:   20 * time.Second,
 		DisableCompression: true,
-		DialTLSContext: func(c context.Context, network, _ string, _ *tls.Config) (net.Conn, error) {
-			d := &net.Dialer{Timeout: 6 * time.Second, KeepAlive: 25 * time.Second}
-			rawConn, derr := d.DialContext(c, "tcp", tcpTarget)
-			if derr != nil {
-				return nil, derr
-			}
-			tlsConn := tls.Client(rawConn, h2TLS)
-			if herr := tlsConn.HandshakeContext(c); herr != nil {
-				_ = rawConn.Close()
-				return nil, herr
-			}
-			if tlsConn.ConnectionState().NegotiatedProtocol != "h2" {
-				_ = tlsConn.Close()
-				return nil, errors.New("MASQUE 端点未协商 HTTP/2")
-			}
-			return tlsConn, nil
+		DialTLSContext: func(c context.Context, _, _ string, _ *tls.Config) (net.Conn, error) {
+			return dialMasqueTLS(c, h2TLS, stealth, tcpTarget)
 		},
 	}
 
@@ -554,6 +546,7 @@ func (cfg MasqueConfig) targets() ([]MasqueTarget, error) {
 
 type masqueDialer struct {
 	tls     *tls.Config
+	stealth bool
 	uri     string
 	targets []MasqueTarget
 }
@@ -571,7 +564,11 @@ func newMasqueDialer(cfg MasqueConfig) (*masqueDialer, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w：端点公钥无效", errMasqueCredentials)
 	}
-	conf, err := prepareMasqueTLSConfig(priv, pin, strings.TrimSpace(cfg.SNI))
+	name := strings.TrimSpace(cfg.SNI)
+	if name == "" && cfg.Stealth {
+		name = camouflageName()
+	}
+	conf, err := prepareMasqueTLSConfig(priv, pin, name)
 	if err != nil {
 		return nil, err
 	}
@@ -579,7 +576,7 @@ func newMasqueDialer(cfg MasqueConfig) (*masqueDialer, error) {
 	if uri == "" {
 		uri = masqueDefaultConnectURI
 	}
-	return &masqueDialer{tls: conf, uri: uri, targets: targets}, nil
+	return &masqueDialer{tls: conf, stealth: cfg.Stealth, uri: uri, targets: targets}, nil
 }
 
 func (d *masqueDialer) dial(ctx context.Context, target MasqueTarget, timeout time.Duration) (*masqueSession, error) {
@@ -592,7 +589,7 @@ func (d *masqueDialer) dial(ctx context.Context, target MasqueTarget, timeout ti
 	var session *masqueSession
 	var err error
 	if target.Transport == masqueH2 {
-		session, err = dialMasqueHTTP2(dialCtx, d.tls, d.uri, target.Endpoint)
+		session, err = dialMasqueHTTP2(dialCtx, d.tls, d.stealth, d.uri, target.Endpoint)
 	} else {
 		session, err = dialMasqueHTTP3(dialCtx, d.tls, d.uri, target.Endpoint)
 	}

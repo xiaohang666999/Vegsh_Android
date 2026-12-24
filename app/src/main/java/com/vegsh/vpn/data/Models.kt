@@ -36,7 +36,6 @@ data class WarpEndpoint(
     val displayName: String get() = if (isMasque) "$address · $transport" else address
     val isIPv6: Boolean get() = ip.contains(":")
     val address: String get() = if (isIPv6) "[$ip]:$port" else "$ip:$port"
-    val is8x: Boolean get() = ip.startsWith("8.")
     val regionDisplay: String
         get() = when {
             region.isNotBlank() && colo.isNotBlank() && region != colo -> "$region · $colo"
@@ -64,7 +63,9 @@ data class WarpScanRequest(
     val maxIps: Int = 0,
     val scanId: Long = 0L,
     val masqueConfig: MasqueNativeConfig? = null,
-    val connectivityUrl: String = DEFAULT_CONNECTIVITY_URL
+    val connectivityUrl: String = DEFAULT_CONNECTIVITY_URL,
+    val awgEnabled: Boolean = false,
+    val awgQuic: Boolean = false
 )
 
 data class WarpScanProgress(
@@ -90,10 +91,13 @@ data class WireGuardNativeConfig(
     val reserved: List<Int>,
     val mtu: Int = 1280,
     val awgEnabled: Boolean = false,
+    val awgQuic: Boolean = false,
     val awgJc: Int = 4,
     val awgJmin: Int = 40,
     val awgJmax: Int = 120,
-    val awgI1: String = ""
+    val awgI1: String = "",
+    // Tried in order when a chain cannot open its first hop through endpoint.
+    val alternatives: List<String> = emptyList()
 )
 
 data class EngineStats(
@@ -175,8 +179,7 @@ data class ChainConnectRequest(
     val masqueConfig: MasqueNativeConfig? = null,
     val candidates: List<ChainVpnGateCandidate>,
     val pingTimeoutMs: Int = 5000,
-    val connectivityUrl: String = DEFAULT_CONNECTIVITY_URL,
-    val skipConnectivity: Boolean = false
+    val skipConnectivity: Boolean = true
 )
 
 data class ChainConnectResponse(
@@ -189,6 +192,7 @@ data class ChainConnectResponse(
     val google204Ms: Long = -1L,
     val triedCount: Int = 0,
     val error: String = "",
+    val warpEndpoint: String = "",
     val masque: MasqueConnection? = null,
     override val authRejected: Boolean = false
 ) : MasqueResult
@@ -338,18 +342,6 @@ data class WarpWebProxyResponse(
     override val authRejected: Boolean = false
 ) : MasqueResult
 
-data class WarpGoogleProbeRequest(
-    val warpConfig: WireGuardNativeConfig,
-    val timeoutMs: Int = 5000,
-    val connectivityUrl: String = DEFAULT_CONNECTIVITY_URL
-)
-
-data class WarpGoogleProbeResponse(
-    val ok: Boolean = false,
-    val rttMs: Long = -1L,
-    val error: String = ""
-)
-
 data class ChainProtonRequest(
     val warpConfig: WireGuardNativeConfig? = null,
     val useMasque: Boolean = false,
@@ -359,10 +351,9 @@ data class ChainProtonRequest(
     val exitCountry: String = "",
     // A row selected on the All tab is still a manual choice.
     val serverPinned: Boolean = false,
-    val serversFetchedAt: Long = 0L, // Unix seconds; older caches have no timestamp.
+    val serversFetchedAt: Long = 0L, // Unix seconds; 0 when the cache has no timestamp.
     val pingTimeoutMs: Int = 7000,
-    val connectivityUrl: String = DEFAULT_CONNECTIVITY_URL,
-    val skipConnectivity: Boolean = false
+    val skipConnectivity: Boolean = true
 )
 
 data class ChainProtonResponse(
@@ -376,6 +367,7 @@ data class ChainProtonResponse(
     val updatedAccount: ProtonGuestAccount? = null,
     val updatedServers: List<ProtonServerNode>? = emptyList(),
     val error: String = "",
+    val warpEndpoint: String = "",
     val masque: MasqueConnection? = null,
     override val authRejected: Boolean = false
 ) : MasqueResult
@@ -388,10 +380,20 @@ data class AttachProtonRequest(
     val mtu: Int = 1280
 )
 
-enum class WarpTransportProtocol(val label: String) {
+enum class WarpTransportProtocol(
+    val label: String,
+    val isMasque: Boolean = false,
+    val usesAwg: Boolean = false
+) {
     WIREGUARD("WireGuard"),
-    AWG("AWG"),
-    MASQUE("MASQUE")
+    AWG("AWG", usesAwg = true),
+
+    /** AWG whose first packets are complete QUIC handshakes with an ordinary website name. */
+    AWG_QUIC("AWG-QUIC", usesAwg = true),
+    MASQUE("MASQUE", isMasque = true),
+
+    /** MASQUE with a browser TLS handshake that names neither WARP nor Cloudflare's client. */
+    MASQUE_STEALTH("MASQUE 伪装", isMasque = true)
 }
 
 data class MasqueAccount(
@@ -456,10 +458,10 @@ data class MasqueNativeConfig(
     val addressV4: String = "172.16.0.2",
     val addressV6: String = "",
     val sni: String = "consumer-masque.cloudflareclient.com",
+    val stealth: Boolean = false,
     val mtu: Int = 1280,
     val transport: String,
-    val alternatives: List<MasqueTarget> = emptyList(),
-    val connectivityUrl: String = ""
+    val alternatives: List<MasqueTarget> = emptyList()
 )
 
 data class MasqueProbeRequest(
@@ -481,7 +483,8 @@ enum class ProxyMode(val label: String, val protocolDesc: String) {
     WARP_DIRECT("WARP 直连", "WireGuard"),
     CHAIN_WARP_VPNGATE("链式代理 (WARP → VPNGate)", "WireGuard → OpenVPN"),
     CHAIN_WARP_PROTON("链式代理 (WARP → Proton VPN)", "WireGuard → WireGuard"),
-    VPNGATE_DIRECT("仅 VPNGate 节点", "OpenVPN")
+    VPNGATE_DIRECT("仅 VPNGate 节点", "OpenVPN"),
+    VPNGATE_SSTP("仅 VPNGate 节点", "SSTP")
 }
 
 enum class PerAppMode(val title: String, val subtitle: String) {

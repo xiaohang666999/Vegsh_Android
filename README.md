@@ -1,6 +1,6 @@
 # Vegsh
 
-**Vegsh** 是一款基于 Android 平台的自包含多协议 VPN 客户端（当前版本 `v1.2.7`，包名 `com.vegsh.vpn`），内置纯 Go 实现的 **WireGuard (`wireguard-go`) + AmneziaWG (AWG) + MASQUE (RFC 9484 CONNECT-IP over HTTP/3 & HTTP/2) + OpenVPN (`minivpn`) + `gVisor netstack`** 链式代理内核，无需依赖外部 VPN 客户端即可直接完成 **Cloudflare WARP 节点优选、多协议 WARP 直连、VPNGate 链式/直连** 以及 **Proton VPN 游客免邮箱注册 + 链式代理（WARP → Proton VPN）**。
+**Vegsh** 是一款基于 Android 平台的自包含多协议 VPN 客户端（当前版本 `v1.2.8`，包名 `com.vegsh.vpn`），内置纯 Go 实现的 **WireGuard (`wireguard-go`) + AmneziaWG (AWG) + MASQUE (RFC 9484 CONNECT-IP over HTTP/3 & HTTP/2) + OpenVPN (`minivpn`) + SSTP + `gVisor netstack`** 链式代理内核，无需依赖外部 VPN 客户端即可直接完成 **Cloudflare WARP 节点优选、多协议 WARP 直连、VPNGate 链式/直连** 以及 **Proton VPN 游客免邮箱注册 + 链式代理（WARP → Proton VPN）**。
 
 - **项目主页**：https://github.com/xiaohang666999/Vegsh_Android
 - **历史版本**：https://github.com/xiaohang666999/Vegsh_Android/releases
@@ -9,16 +9,21 @@
 
 ## 核心特性
 
-### 1. 三种 WARP 传输协议（主页一键切换）
+### 1. 五种 WARP 传输协议（主页「传输协议」菜单切换）
 - **WireGuard**：默认协议，使用 Curve25519 密钥与 Cloudflare WARP 3 字节 `reserved` 客户端标识。
 - **AWG (AmneziaWG)**：面向 Cloudflare WARP 边缘兼容的混淆模式，每次握手前在同一 UDP 五元组上发送 QUIC 风格 CPS 协议特征伪装包（`I1`）及随机垃圾包（`Jc=3, Jmin=64, Jmax=128`），直接复用现有 WARP 账号与扫描节点。
+- **AWG-QUIC**：在 AWG 基础上，把每次握手前的伪装包换成可被正常解密的 QUIC v1 Initial。包内是完整的浏览器 TLS ClientHello，域名为常见网站，不出现 WARP 或 Cloudflare 客户端名称。节点扫描与验证使用同样的伪装，账号和节点与 WireGuard、AWG 共用。
 - **MASQUE**：基于 RFC 9484 CONNECT-IP（ECDSA P-256 客户端证书 + 边缘公钥校验），支持 **HTTP/3（QUIC）** 和 **HTTP/2（TCP/443）**。使用独立的 Cloudflare WARP 设备、节点缓存和选点设置。首次使用自动注册，凭据被拒绝时重新注册一次。
+- **MASQUE 伪装**：账号、节点与 MASQUE 共用。HTTP/2 连接使用 Chrome 的 TLS 指纹，ClientHello 分成两条 TLS 记录发送；HTTP/3 与 HTTP/2 的 SNI 均为常见网站域名，不使用 `consumer-masque.cloudflareclient.com`。服务器身份仍由注册时取得的公钥校验，证书不符时重新拨号。
+- 伪装降低按协议特征和域名识别的概率，不能绕过对 IP 地址或 UDP 的整体封锁。UDP 不可用时，选择 MASQUE 伪装并在节点页选「HTTP/2」。
 
-### 2. 四种连接模式
-- **WARP 直连（WireGuard / AWG / MASQUE）**：自动注册 Cloudflare WARP 账号与密钥，按所选传输协议建立隧道。
-- **链式代理（WARP → VPNGate）**：第 1 跳建立用户态 WARP（支持 WireGuard / AWG / MASQUE）+ `gVisor netstack`，第 2 跳在隧道内部拨号连接 VPNGate OpenVPN 节点。
-- **链式代理（WARP → Proton VPN 游客免费）**：第 1 跳建立 WARP `netstack`（支持 WireGuard / AWG / MASQUE），第 2 跳在隧道内部运行 Proton VPN WireGuard 节点。
+### 2. 五种连接模式
+- **WARP 直连**：自动注册 Cloudflare WARP 账号与密钥，按所选传输协议建立隧道。
+- **链式代理（WARP → VPNGate）**：第 1 跳建立用户态 WARP（支持全部 WARP 传输协议）+ `gVisor netstack`，第 2 跳在隧道内部拨号连接 VPNGate OpenVPN 节点。
+- **链式代理（WARP → Proton VPN 游客免费）**：第 1 跳建立 WARP `netstack`（支持全部 WARP 传输协议），第 2 跳在隧道内部运行 Proton VPN WireGuard 节点。
+- **链式首跳自动切换**：两种链式模式中，WARP 节点握手无响应或隧道不通时，自动换下一个节点，首跳总时限 30 秒。所选节点排在最前，其余按延迟排序；MASQUE 只在节点页筛选范围内切换。全部失败才报错，主页显示实际使用的节点。
 - **VPNGate 直连（OpenVPN）**：支持直接连接任意 VPNGate 公共中继节点。
+- **VPNGate 直连（SSTP）**：连接同一批节点的 TCP 端口，隧道封装在 HTTPS 形式的 TLS 连接内，外部看不到 OpenVPN 握手特征。支持 MS-CHAPv2 与 PAP 认证，校验 `<主机名>.opengw.net` 证书和加密绑定。只提供 UDP 端口的节点不支持 SSTP。
 
 ### 3. Proton VPN 游客注册与嵌入式人机验证
 - **免邮箱本地注册**：内置 Ed25519 → X25519 密钥派生、WireGuard 会话证书签发与到期自动续签，自动经由 WARP 通道向 Proton 官方接口注册游客账号并拉取免费节点。
@@ -27,20 +32,20 @@
 ### 4. 出口连接
 - **VPNGate**：家宽节点优先，并显示「家宽」标签。该标签根据运营者信息、反向 DNS 和运营商特征推断，不代表运营商认证。可按地区筛选；延迟测试后，同类节点按可用性和连通性测试延迟排序。
 - **Proton VPN**：自动模式按 WARP 隧道内的地区延迟、区内节点负载依次升序选择。指定地区时仅在该地区内重试。
-- **指定出口**：单个节点的「链式使用」按钮直接连接该节点，VPNGate 另有直连模式。
+- **指定出口**：单个节点的「链式使用」按钮直接连接该节点，VPNGate 另有直连模式，默认 OpenVPN；主页已选 SSTP 时沿用 SSTP。
 
 ### 5. WARP 节点
 - 未连接时启动应用，按上次的扫描范围快速刷新，自动选择本轮按延迟排序的第一项。连接中或已连接时再次打开应用，不自动刷新或重置选择。
-- 刷新期间请求连接，首个可用节点出现后停止探测，底层扫描退出后立即连接，不用旧缓存代替本轮结果。启用连通性测试时，仅通过验证的节点可用。等待可取消，扫描失败或停止且无新节点时不发起连接。
+- 刷新期间请求连接，首个可用节点出现后停止探测，底层扫描退出后立即连接，不用旧缓存代替本轮结果。启用连通性测试时，刷新结果只包含通过验证的节点。等待可取消，扫描失败或停止且无新节点时不发起连接。
 - 点击节点即可按当前协议直连。MASQUE 锁定 IP、端口和传输方式；同一地址的 H3 和 H2 分开显示。切换到链式模式后可继续使用所选首跳。仅 VPNGate 直连不依赖 WARP 节点。
 - **MASQUE 扫描**：按设备配置及消费版 WARP 入口尝试 IPv4、IPv6 或双栈。可选自动、仅 HTTP/3、仅 HTTP/2。使用真实 CONNECT-IP 握手计时；开启连通性测试后，还会通过同一隧道验证网址并单独显示耗时。快速刷新优先常用端口；全量扫描扩展 QUIC 候选端口。
-- **MASQUE 重连**：自动选点允许在所选范围内尝试其他端点和传输方式，固定节点时按原选择重连，不切换为 WireGuard。会话意外断开时尝试恢复，每分钟最多一次。实际地址与传输方式显示在主页。
-- **MASQUE 出口操作**：已连接时，VPNGate 列表、延迟测试、Proton 注册、证书、列表和人机验证复用当前首跳。未连接时按 MASQUE 配置建立临时隧道，验证代理不可用时提示重试，不绕过隧道直连。Proton 和 VPNGate 的第二跳协议不变。
-- **WireGuard / AWG 扫描**：快速刷新采用 32 路握手、12 路验证；全量扫描采用 40 路握手、14 路验证。已连接时手动扫描不降低并发。快速刷新对每个地址最多尝试 3 个端口，优先复用本轮有响应的端口。全量扫描保留完整端口列表。连通性验证通过即显示节点，地区查询不阻塞首个结果。扫描的短时验证隧道一次只收发单个数据包；不改变常驻 VPN 的收发配置。
-- WireGuard / AWG 支持 IPv4、IPv6、双栈、仅 8.x 以及手动全量扫描。WARP 已连接时，手动扫描使用独立账号，Proton 和 VPNGate 刷新复用现有 WARP 隧道。
-- 设置 → 连接与检测 → 连通性测试：开关控制连接时是否验证节点；测试网址始终可编辑，首页状态点也使用它。默认 `http://cp.cloudflare.com/generate_204`，可改为返回 HTTP 200 或 204 的 HTTP(S) 网址。点击「应用」立即保存；「重置」只把默认网址填回输入框。不要填写包含敏感信息的网址。已启动的批次使用开始时的地址，新扫描、连接和延迟测试使用已应用的地址。
-- 开关关闭时连接过程不验证节点；手动 VPNGate 延迟测试仍使用已保存的网址。
-- **首页状态点**：右上角圆点显示当前隧道的连通状态。绿色表示检测通过，红色表示检测失败（超时、解析失败或响应不符；默认网址必须返回 204），灰色表示未连接或首次结果尚未返回。圆点不受「连通性测试」开关影响。仅首页可见时检测，间隔 5 秒、超时 5000 ms。切换网址无需重连。
+- **MASQUE 重连**：自动选点允许在所选范围内尝试其他端点和传输方式，WARP 直连固定节点时按原选择重连，链式模式先试固定节点再换其他端点，均不切换为 WireGuard。会话意外断开时尝试恢复，每分钟最多一次。实际地址与传输方式显示在主页。
+- **MASQUE 出口操作**：已连接时，VPNGate 列表、延迟测试、Proton 注册、证书、列表和人机验证复用当前首跳。未连接时按 MASQUE 配置建立临时隧道，验证代理不可用时提示重试，不绕过隧道直连。第二跳协议：Proton 为 WireGuard，VPNGate 为 OpenVPN。
+- **WireGuard / AWG 扫描**：快速刷新采用 32 路握手、12 路验证；全量扫描采用 40 路握手、14 路验证。已连接时手动扫描使用相同并发。快速刷新对每个地址最多尝试 3 个端口，优先复用本轮有响应的端口。全量扫描保留完整端口列表。连通性验证通过即显示节点，地区查询不阻塞首个结果。扫描的短时验证隧道一次只收发单个数据包，与常驻 VPN 的收发配置相互独立。
+- WireGuard / AWG 支持 IPv4、IPv6、双栈以及手动全量扫描，IPv4 范围包含全部 WARP 地址段。WARP 已连接时，手动扫描使用独立账号，Proton 和 VPNGate 刷新复用现有 WARP 隧道。
+- 设置 → 连接与检测 → 连通性测试：开关控制刷新 WARP 节点时是否验证连通性；测试网址始终可编辑，首页状态点也使用它。默认 `http://cp.cloudflare.com/generate_204`，可改为返回 HTTP 200 或 204 的 HTTP(S) 网址。点击「应用」立即保存；「重置」只把默认网址填回输入框。不要填写包含敏感信息的网址。已启动的批次使用开始时的地址，新扫描和延迟测试使用已应用的地址。
+- 连接过程不执行连通性测试，直接使用所选节点或延迟最低的节点；链式模式的首跳只确认隧道可用。手动 VPNGate 延迟测试使用已保存的网址，不受开关影响。
+- **首页状态点**：右上角圆点显示当前隧道的连通状态。绿色表示检测通过，红色表示连续两次检测失败或当前没有可用网络，灰色表示未连接或首次结果尚未返回。检测失败一次时立即复测，结果确定前保持原状态。域名解析依次询问隧道内的多个 DNS 服务器，丢失单个数据包不算失败。默认网址必须返回 204，自定义网址返回 2xx 或 3xx 即为连通。圆点不受「连通性测试」开关影响。仅首页可见时检测，间隔 5 秒、超时 5000 ms；切换 Wi-Fi 或移动网络、修改网址后立即重新检测，无需重连。
 - 只有首页可见时每秒读取流量，其他页面或后台每 10 秒只检查内核运行状态。
 
 ### 6. 广告与跟踪拦截
@@ -58,6 +63,7 @@
 - 限制：系统「专用 DNS」指定主机名、应用自带 DoH 时只能按 IP 分流；直连的域名查询对当前网络的 DNS 服务商可见；当前网络没有 IPv6 时，IPv6 目标仍走隧道。
 
 ### 8. 局域网代理共享、分应用代理与应用内更新
+- **重新连接提示**：已连接时修改连接模式、传输协议、WARP 自动选点、MASQUE 节点筛选、VPNGate 直连节点、分应用规则，或打开需要虚拟解析器的广告拦截与地区域名规则，导航栏上方持续显示「设置已保存，重新连接 VPN 时生效」。提示独占一行，不遮挡页面内容；重新连接、断开或改回原值后消失。立即生效的选项不触发提示。
 - **局域网代理共享（HTTP / SOCKS5）**：通过 `TunnelMux` 活动隧道复用器在单一端口同时提供 HTTP / HTTPS `CONNECT` 与 SOCKS5 代理，支持自定义端口并在已连接时热启停。
 - **分应用代理（Per-App VPN）**：支持全局代理、白名单、黑名单三种模式，自动排除自身防止回环。
 - **应用内更新**：首页与设置页支持检查 GitHub Releases 最新版本，在应用内下载 APK 并调起系统安装器。覆盖安装要求包名及签名一致。
@@ -84,13 +90,18 @@ libvegshcore.so (Go CGO Shared Library: arm64-v8a / armeabi-v7a)
   ├── masque_registration.go # Cloudflare WARP MASQUE 设备注册与端点解析
   ├── masque_scanner.go   # MASQUE 握手、连通性过滤与增量结果
   ├── masque_network.go   # 双栈网络栈、DNS、Android TUN 收发
-  ├── masque_route.go     # 端点切换、首跳连通性验证与会话绑定
+  ├── masque_route.go     # 端点切换与会话绑定
+  ├── warp_hop.go         # 链式首跳：WireGuard / AWG 节点逐个尝试与自动切换
   ├── packet_link.go      # 扫描与 MASQUE 共用的有界数据包队列
+  ├── camouflage_tls.go   # MASQUE 伪装：浏览器 TLS 指纹、ClientHello 分段与公钥校验重拨
+  ├── quic_decoy.go       # AWG-QUIC 伪装包：完整的 QUIC v1 Initial
+  ├── sstp.go             # SSTP 隧道：TLS、PPP 协商与 IPv4 数据包收发
+  ├── mschapv2.go         # SSTP 使用的 MS-CHAPv2 认证与会话密钥
   ├── reserved_bind.go    # WireGuard Reserved 字节注入 + AmneziaWG (AWG) CPS 伪装包与垃圾包混淆 Bind
   ├── proton.go           # Proton 游客注册、人机验证解析、本地 WARP 网页代理与 Proton 第二跳
   ├── proton_selection.go # WARP 隧道内的 Proton 地区延迟采样与区内低负载优选
   ├── connectivity.go     # 隧道内 HTTP(S) 连通性测试与网址解析
-  ├── vpngate_204.go      # VPNGate 延迟测试与 WARP 连接前验证
+  ├── vpngate_204.go      # VPNGate 延迟测试
   ├── vpngate_fetch.go    # 通过 WARP / 直连拉取与解析 VPNGate CSV 节点
   ├── warp_scanner.go     # WireGuard 握手探测、连通性过滤与增量进度
   ├── warp_probe.go       # 扫描专用 UDP 收发与端口调度

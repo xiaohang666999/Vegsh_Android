@@ -20,4 +20,16 @@ class ConnectivityDotTest {
         assertEquals(ConnectivityDot.RED, dot(ConnectionState.CONNECTED, false))
         assertEquals(ConnectivityDot.GRAY, dot(ConnectionState.CONNECTED, null))
     }
+
+    @Test fun oneFailureIsCheckedAgainBeforeItCounts() {
+        val filter = ReachabilityFilter()
+        assertEquals(true, filter.accept(true))
+        assertEquals(null, filter.accept(false))
+        assertEquals(true, filter.accept(true))
+        assertEquals(null, filter.accept(false))
+        assertEquals(false, filter.accept(false))
+        assertEquals(false, filter.accept(false))
+        assertEquals(true, filter.accept(true))
+        assertEquals(null, filter.accept(false))
+    }
 }

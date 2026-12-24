@@ -20,7 +20,6 @@ import com.vegsh.vpn.data.WarpEndpoint
 import com.vegsh.vpn.data.WarpRepository
 import com.vegsh.vpn.data.WarpScanCoordinator
 import com.vegsh.vpn.data.WarpScanUiState
-import com.vegsh.vpn.data.WarpTransportProtocol
 import com.vegsh.vpn.data.accepts
 import com.vegsh.vpn.data.allowsWarpRefresh
 import com.vegsh.vpn.databinding.FragmentWarpNodesBinding
@@ -68,12 +67,8 @@ class WarpNodesFragment : Fragment() {
             adapter.refreshSelection(checked, store.getManualWarpNode())
         }
 
-        val masque = store.getWarpProtocol() == WarpTransportProtocol.MASQUE
+        val masque = store.getWarpProtocol().isMasque
         if (masque) {
-            binding.chipScopeAll.text = "IPv4"
-            binding.chipScope8x.visibility = View.GONE
-            binding.chipScopeIpv6.text = "IPv6"
-            binding.chipScopeDual.text = "双栈"
             binding.chipGroupMasque.visibility = View.VISIBLE
             val initial = when (store.masqueFilter().transport) {
                 MASQUE_H3 -> R.id.chipMasqueH3
@@ -95,7 +90,6 @@ class WarpNodesFragment : Fragment() {
         }
         selectedScope = store.getWarpScanScope()
         val initialChipId = when (selectedScope) {
-            "only_8x" -> R.id.chipScope8x
             "ipv6" -> R.id.chipScopeIpv6
             "dual" -> R.id.chipScopeDual
             else -> R.id.chipScopeAll
@@ -103,7 +97,6 @@ class WarpNodesFragment : Fragment() {
         binding.chipGroupScope.check(initialChipId)
         binding.chipGroupScope.setOnCheckedStateChangeListener { _, checkedIds ->
             selectedScope = when {
-                checkedIds.contains(R.id.chipScope8x) -> "only_8x"
                 checkedIds.contains(R.id.chipScopeIpv6) -> "ipv6"
                 checkedIds.contains(R.id.chipScopeDual) -> "dual"
                 else -> "all"
@@ -202,7 +195,6 @@ class WarpNodesFragment : Fragment() {
         binding.btnFullScan.isEnabled = !scanning && canStart
         val canFilter = !scanning && canStart
         binding.chipScopeAll.isEnabled = canFilter
-        binding.chipScope8x.isEnabled = canFilter
         binding.chipScopeIpv6.isEnabled = canFilter
         binding.chipScopeDual.isEnabled = canFilter
         binding.chipMasqueAuto.isEnabled = canFilter
@@ -274,17 +266,8 @@ class WarpNodesFragment : Fragment() {
             holder.binding.tvRtt.text = "${item.rttMs} ms"
             val isLowest = lowestKey != null && item.nodeKey == lowestKey
             holder.binding.tvLowestBadge.visibility = if (isLowest) View.VISIBLE else View.GONE
-            if (item.isMasque) {
-                holder.binding.tv8xBadge.visibility = View.GONE
-            } else if (item.is8x) {
-                holder.binding.tv8xBadge.visibility = View.VISIBLE
-                holder.binding.tv8xBadge.text = "8.x"
-            } else if (item.isIPv6) {
-                holder.binding.tv8xBadge.visibility = View.VISIBLE
-                holder.binding.tv8xBadge.text = "IPv6"
-            } else {
-                holder.binding.tv8xBadge.visibility = View.GONE
-            }
+            holder.binding.tvIpv6Badge.visibility =
+                if (item.isIPv6 && !item.isMasque) View.VISIBLE else View.GONE
 
             val regionText = item.regionDisplay
             if (!item.isMasque && regionText.isNotBlank()) {

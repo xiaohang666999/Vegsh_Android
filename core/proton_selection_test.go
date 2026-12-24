@@ -162,7 +162,7 @@ func TestProtonLoadCacheFreshness(t *testing.T) {
 		req  ChainProtonRequest
 		want bool
 	}{
-		{ChainProtonRequest{}, true}, // legacy cache
+		{ChainProtonRequest{}, true}, // no timestamp
 		{ChainProtonRequest{ServersFetchedAt: now - 119}, false},
 		{ChainProtonRequest{ServersFetchedAt: now - 120}, true},
 		{ChainProtonRequest{ServersFetchedAt: now + 5}, true},

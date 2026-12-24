@@ -63,7 +63,7 @@ func probeOpenVPNConnectivity(
 			if sz <= 0 || (bufs[0][0]>>4) != 4 {
 				continue
 			}
-			// Must copy slice because minivpn's TUN.Write passes slice ownership on a channel
+			// Copy the slice because minivpn's TUN.Write passes slice ownership on a channel
 			pktCopy := make([]byte, sz)
 			copy(pktCopy, bufs[0][:sz])
 			_ = ovpnTun.SetWriteDeadline(time.Now().Add(2 * time.Second))
@@ -94,7 +94,7 @@ func probeOpenVPNConnectivity(
 		}
 	}()
 
-	// Clean detach guarantees ZERO leaked goroutines and restores ovpnTun deadlines
+	// Join both goroutines, then restore the ovpnTun deadlines.
 	detach := func() {
 		stopping.Store(true)
 		_ = netTun.Close()
@@ -384,20 +384,8 @@ func testSingleVpnGate204(
 }
 
 // =========================================================================
-// Single WARP node connectivity probe (for auto-failover connect)
+// Cancelable context shared by standalone WARP probes
 // =========================================================================
-
-type WarpGoogleProbeRequest struct {
-	ConnectivityURL string          `json:"connectivityUrl"`
-	WarpConfig      WireGuardConfig `json:"warpConfig"`
-	TimeoutMs       int             `json:"timeoutMs"`
-}
-
-type WarpGoogleProbeResponse struct {
-	OK    bool   `json:"ok"`
-	RttMs int64  `json:"rttMs"`
-	Error string `json:"error,omitempty"`
-}
 
 var warpProbeMu sync.Mutex
 var warpProbeCancel context.CancelFunc
@@ -431,52 +419,4 @@ func CancelWarpGoogleProbe() {
 	if cancel != nil {
 		cancel()
 	}
-}
-
-// ProbeWarpGoogle204 brings up a temporary userspace WARP netstack for one endpoint,
-// checks the configured URL inside the tunnel,
-// and synchronously tears down the temporary WireGuard device before returning so
-// the caller can immediately attach the real TUN (or fail over to the next node).
-func ProbeWarpGoogle204(reqJSON string) string {
-	var req WarpGoogleProbeRequest
-	if err := json.Unmarshal([]byte(reqJSON), &req); err != nil {
-		b, _ := json.Marshal(WarpGoogleProbeResponse{OK: false, RttMs: -1, Error: "invalid probe request: " + err.Error()})
-		return string(b)
-	}
-	target, err := parseConnectivityURL(req.ConnectivityURL)
-	if err != nil {
-		b, _ := json.Marshal(WarpGoogleProbeResponse{RttMs: -1, Error: err.Error()})
-		return string(b)
-	}
-	if req.WarpConfig.PrivateKey == "" || req.WarpConfig.Endpoint == "" {
-		b, _ := json.Marshal(WarpGoogleProbeResponse{OK: false, RttMs: -1, Error: "missing WARP config"})
-		return string(b)
-	}
-	if req.TimeoutMs <= 0 {
-		req.TimeoutMs = 5000
-	}
-
-	ctx, cancel := beginWarpProbe(time.Duration(req.TimeoutMs) * time.Millisecond)
-	defer cancel()
-
-	cfg := req.WarpConfig
-	if cfg.MTU <= 0 || cfg.MTU > 1280 {
-		cfg.MTU = 1280
-	}
-
-	dev, tnet, err := startTempWarpNetstack(ctx, cfg)
-	if err != nil {
-		b, _ := json.Marshal(WarpGoogleProbeResponse{OK: false, RttMs: -1, Error: "WARP 握手初始化失败: " + err.Error()})
-		return string(b)
-	}
-	// Close synchronously before returning so real StartWireGuard never collides on the same key
-	defer dev.Close()
-
-	rttMs, err := target.probeInTunnel(ctx, tnet, false)
-	if err != nil {
-		b, _ := json.Marshal(WarpGoogleProbeResponse{RttMs: -1, Error: err.Error()})
-		return string(b)
-	}
-	b, _ := json.Marshal(WarpGoogleProbeResponse{OK: true, RttMs: rttMs})
-	return string(b)
 }

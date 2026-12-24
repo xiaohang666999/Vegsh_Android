@@ -9,7 +9,7 @@ extern char* VegshGetScanProgress(long long since);
 extern void VegshCancelWarpScan(long long scanID);
 extern char* VegshStartWireGuard(int tunFd, char* cfg);
 extern char* VegshPrepareChainWarpVpnGate(char* wgCfg, char* ovpn);
-extern char* VegshPrepareDirectVpnGate(char* ovpn);
+extern char* VegshPrepareDirectVpnGate(char* ovpn, char* sstpHost);
 extern char* VegshAttachTunToOpenVPN(int tunFd);
 extern char* VegshStopVpn(void);
 extern char* VegshGetStats(int traffic);
@@ -23,7 +23,6 @@ extern char* VegshPrepareChainWarpProton(char* req);
 extern char* VegshAttachTunToProton(int tunFd, char* req);
 extern char* VegshStartWarpWebProxy(char* req);
 extern void VegshStopWarpWebProxy(long long id);
-extern char* VegshProbeWarpGoogle204(char* req);
 extern char* VegshRegisterMasqueAccount(long long id);
 extern void VegshCancelMasqueRegistration(long long id);
 extern char* VegshProbeMasqueGoogle204(char* req);
@@ -96,11 +95,13 @@ Java_com_vegsh_vpn_core_NativeVpnCore_prepareChainWarpVpnGate(JNIEnv* env, jobje
 }
 
 JNIEXPORT jstring JNICALL
-Java_com_vegsh_vpn_core_NativeVpnCore_prepareDirectVpnGate(JNIEnv* env, jobject thiz, jstring ovpnCfg) {
+Java_com_vegsh_vpn_core_NativeVpnCore_prepareDirectVpnGate(JNIEnv* env, jobject thiz, jstring ovpnCfg, jstring sstpHost) {
     (void)thiz;
     const char* ovpn = (*env)->GetStringUTFChars(env, ovpnCfg, NULL);
-    char* res = VegshPrepareDirectVpnGate((char*)ovpn);
+    const char* host = (*env)->GetStringUTFChars(env, sstpHost, NULL);
+    char* res = VegshPrepareDirectVpnGate((char*)ovpn, (char*)host);
     (*env)->ReleaseStringUTFChars(env, ovpnCfg, ovpn);
+    (*env)->ReleaseStringUTFChars(env, sstpHost, host);
     return cstr_to_jstring_and_free(env, res);
 }
 
@@ -203,15 +204,6 @@ Java_com_vegsh_vpn_core_NativeVpnCore_stopWarpWebProxy(JNIEnv* env, jobject thiz
     (void)env;
     (void)thiz;
     VegshStopWarpWebProxy((long long)id);
-}
-
-JNIEXPORT jstring JNICALL
-Java_com_vegsh_vpn_core_NativeVpnCore_probeWarpGoogle204(JNIEnv* env, jobject thiz, jstring reqJson) {
-    (void)thiz;
-    const char* req = (*env)->GetStringUTFChars(env, reqJson, NULL);
-    char* res = VegshProbeWarpGoogle204((char*)req);
-    (*env)->ReleaseStringUTFChars(env, reqJson, req);
-    return cstr_to_jstring_and_free(env, res);
 }
 
 JNIEXPORT jstring JNICALL

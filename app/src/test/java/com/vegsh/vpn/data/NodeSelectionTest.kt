@@ -31,6 +31,31 @@ class NodeSelectionTest {
         assertTrue(ProxyMode.CHAIN_WARP_PROTON.usesWarpNodes())
         assertTrue(ProxyMode.CHAIN_WARP_VPNGATE.usesWarpNodes())
         assertFalse(ProxyMode.VPNGATE_DIRECT.usesWarpNodes())
+        assertFalse(ProxyMode.VPNGATE_SSTP.usesWarpNodes())
+    }
+
+    @Test fun disguisedProtocolsShareNodesAndSetTheirCoreOptions() {
+        val masqueNode = ipv6.copy(transport = MASQUE_H2)
+        for (protocol in WarpTransportProtocol.entries) {
+            assertEquals(protocol.isMasque, protocol.accepts(masqueNode))
+            assertEquals(!protocol.isMasque, protocol.accepts(ipv6))
+        }
+        fun json(value: Any) = JsonParser.parseString(Gson().toJson(value)).asJsonObject
+
+        val wireGuard = WarpTransportProtocol.entries.filterNot { it.isMasque }.associateWith {
+            json(WarpAccount(privateKey = "k").forRequest("192.0.2.1:2408", it))
+        }
+        assertFalse(wireGuard.getValue(WarpTransportProtocol.WIREGUARD)["awgEnabled"].asBoolean)
+        assertTrue(wireGuard.getValue(WarpTransportProtocol.AWG)["awgEnabled"].asBoolean)
+        assertFalse(wireGuard.getValue(WarpTransportProtocol.AWG)["awgQuic"].asBoolean)
+        assertTrue(wireGuard.getValue(WarpTransportProtocol.AWG_QUIC)["awgEnabled"].asBoolean)
+        assertTrue(wireGuard.getValue(WarpTransportProtocol.AWG_QUIC)["awgQuic"].asBoolean)
+
+        val config = MasqueAccount().configFor(listOf(masqueNode))
+        assertEquals(config, config.disguisedFor(WarpTransportProtocol.MASQUE))
+        val hidden = json(config.disguisedFor(WarpTransportProtocol.MASQUE_STEALTH))
+        assertTrue(hidden["stealth"].asBoolean)
+        assertEquals("", hidden["sni"].asString)
     }
 
     @Test fun masqueFiltersPreserveRegisteredPeersAndSeparateTransports() {
@@ -59,6 +84,25 @@ class NodeSelectionTest {
         assertEquals(MASQUE_H2, auto[1].transport)
         assertTrue(auto.take(4).any { !it.isIPv6 })
         assertTrue(auto.none { it == old })
+    }
+
+    @Test fun chainStartsWithThePinnedNodeAndHasFallbacks() {
+        val wireGuard = warpCandidates(listOf(fresh, old), ipv6, null, direct = false)
+        assertEquals(listOf(ipv6, old, fresh), wireGuard.take(3))
+        assertTrue(wireGuard.size > 3)
+
+        val pin = ipv6.copy(transport = MASQUE_H3)
+        val cached = pin.copy(port = 1201, rttMs = 1)
+        val masque = masqueCandidates(MasqueAccount(), MasqueFilter(), listOf(cached), pin, null, direct = false)
+        assertEquals(pin, masque.first())
+        assertTrue(cached in masque)
+        assertTrue(masque.any { it.transport == MASQUE_H2 })
+
+        // The filter still limits the fallbacks.
+        val filter = MasqueFilter("ipv6", MASQUE_H3)
+        val limited = masqueCandidates(MasqueAccount(), filter, listOf(cached), pin, null, direct = false)
+        assertEquals(pin, limited.first())
+        assertTrue(limited.size > 1 && limited.all(filter::accepts))
     }
 
     @Test fun masqueHelpersNeverIncludeAWireGuardConfig() {
@@ -155,6 +199,16 @@ class NodeSelectionTest {
         assertEquals(29L, result.regionRttMs)
         assertEquals(260L, result.google204Ms)
         assertEquals(0L, Gson().fromJson("{}", ChainProtonResponse::class.java).regionRttMs)
+    }
+
+    @Test fun connectionRequestsNeverAskForConnectivityTest() {
+        fun json(value: Any) = JsonParser.parseString(Gson().toJson(value)).asJsonObject
+        val vpnGate = json(ChainConnectRequest(candidates = emptyList()))
+        val proton = json(ChainProtonRequest(account = ProtonGuestAccount(), candidates = emptyList()))
+        val masque = json(MasqueNativeConfig("", "", "192.0.2.1:443", transport = MASQUE_H3))
+        assertTrue(vpnGate["skipConnectivity"].asBoolean)
+        assertTrue(proton["skipConnectivity"].asBoolean)
+        listOf(vpnGate, proton, masque).forEach { assertFalse(it.has("connectivityUrl")) }
     }
 
     @Test fun regionSurvivesRequestSerializationEvenWhenCacheIsEmpty() {

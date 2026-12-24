@@ -1,10 +1,14 @@
 package com.vegsh.vpn.data
 
-fun ProxyMode.usesWarpNodes(): Boolean = this != ProxyMode.VPNGATE_DIRECT
+fun ProxyMode.usesWarpNodes(): Boolean =
+    this != ProxyMode.VPNGATE_DIRECT && this != ProxyMode.VPNGATE_SSTP
+
+fun ProxyMode.usesVpnGateNode(): Boolean =
+    this != ProxyMode.WARP_DIRECT && this != ProxyMode.CHAIN_WARP_PROTON
 
 fun WarpTransportProtocol.accepts(node: WarpEndpoint): Boolean =
     node.ip.isNotBlank() && node.port in 1..65535 &&
-        (if (this == WarpTransportProtocol.MASQUE) node.isMasque else node.transport.isEmpty())
+        (if (isMasque) node.isMasque else node.transport.isEmpty())
 
 fun warpCandidates(
     nodes: List<WarpEndpoint>,
