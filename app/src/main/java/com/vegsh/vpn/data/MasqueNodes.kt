@@ -5,7 +5,7 @@ internal const val MASQUE_H2 = "H2/TCP"
 internal const val MASQUE_V4 = "162.159.198.1"
 internal val MASQUE_PORTS = listOf(443, 8443, 4443, 500, 1701, 4500, 8095)
 
-internal data class MasqueFilter(val scope: String = "dual", val transport: String = "") {
+data class MasqueFilter(val scope: String = "dual", val transport: String = "") {
     fun accepts(node: WarpEndpoint): Boolean = WarpTransportProtocol.MASQUE.accepts(node) &&
         (transport.isEmpty() || transport == node.transport) && when (scope) {
             "ipv6" -> node.isIPv6
@@ -51,10 +51,13 @@ internal fun masqueCandidates(
     filter: MasqueFilter,
     nodes: List<WarpEndpoint>,
     manual: WarpEndpoint?,
-    fresh: WarpEndpoint?
+    fresh: WarpEndpoint?,
+    direct: Boolean = true
 ): List<WarpEndpoint> {
-    if (fresh == null && manual != null && filter.accepts(manual)) return listOf(manual)
-    val choices = (listOfNotNull(fresh) + nodes.sortedBy { it.rttMs } + masqueScanNodes(account, filter, false))
+    val pinned = manual?.takeIf { fresh == null && filter.accepts(it) }
+    if (direct && pinned != null) return listOf(pinned)
+    // A chain starts with the pinned node and moves on when that one fails.
+    val choices = (listOfNotNull(fresh ?: pinned) + nodes.sortedBy { it.rttMs } + masqueScanNodes(account, filter, false))
         .filter(filter::accepts).distinctBy { it.nodeKey }
     val first = choices.firstOrNull() ?: error("当前范围没有 MASQUE 端点")
     // Reserve early attempts for the other transport and address family, even
@@ -97,11 +100,17 @@ data class WarpRouteHint(val endpoint: String = "", val transport: String = "") 
     }
 }
 
-internal fun WarpAccount.forRequest(endpoint: String) = WireGuardNativeConfig(
+/** The hidden handshake sends no server name of its own; the core picks one. */
+internal fun MasqueNativeConfig.disguisedFor(protocol: WarpTransportProtocol): MasqueNativeConfig =
+    if (protocol == WarpTransportProtocol.MASQUE_STEALTH) copy(sni = "", stealth = true) else this
+
+internal fun WarpAccount.forRequest(endpoint: String, protocol: WarpTransportProtocol) = WireGuardNativeConfig(
     privateKey = privateKey,
     peerPublicKey = peerPublicKey,
     endpoint = endpoint,
     addressV4 = addressV4.ifBlank { "172.16.0.2" },
     addressV6 = addressV6,
-    reserved = reserved
+    reserved = reserved,
+    awgEnabled = protocol.usesAwg,
+    awgQuic = protocol == WarpTransportProtocol.AWG_QUIC
 )

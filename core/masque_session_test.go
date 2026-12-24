@@ -16,6 +16,11 @@ import (
 // CONNECT is a stream, not a single response. The caller releases its dial
 // deadline as soon as the tunnel is ready, but still owns the live session.
 func TestMasqueH2SessionSurvivesDialCleanup(t *testing.T) {
+	t.Run("plain", func(t *testing.T) { testMasqueH2Session(t, false) })
+	t.Run("stealth", func(t *testing.T) { testMasqueH2Session(t, true) })
+}
+
+func testMasqueH2Session(t *testing.T, stealth bool) {
 	ended := make(chan struct{})
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.ProtoMajor != 2 || r.Method != http.MethodConnect {
@@ -43,7 +48,7 @@ func TestMasqueH2SessionSurvivesDialCleanup(t *testing.T) {
 	roots.AddCert(server.Certificate())
 	cfg := &tls.Config{RootCAs: roots, ServerName: "127.0.0.1", MinVersion: tls.VersionTLS12}
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
-	s, err := dialMasqueHTTP2(ctx, cfg, server.URL, server.Listener.Addr().String())
+	s, err := dialMasqueHTTP2(ctx, cfg, stealth, server.URL, server.Listener.Addr().String())
 	cancel()
 	if err != nil {
 		t.Fatal(err)

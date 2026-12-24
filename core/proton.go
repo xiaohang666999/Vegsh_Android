@@ -153,6 +153,7 @@ func protonServersInRegion(nodes []ProtonServerNode, country string) []ProtonSer
 
 type ChainProtonResponse struct {
 	Masque         *MasqueConnection   `json:"masque,omitempty"`
+	WarpEndpoint   string              `json:"warpEndpoint,omitempty"` // node in use as the first hop
 	AuthRejected   bool                `json:"authRejected,omitempty"`
 	OK             bool                `json:"ok"`
 	AssignedIP     string              `json:"assignedIp"`
@@ -866,6 +867,11 @@ func RegisterOrRefreshProtonGuest(reqJSON string) string {
 }
 
 func startTempWarpNetstack(ctx context.Context, cfg WireGuardConfig) (*device.Device, *netstack.Net, error) {
+	cfg.MTU = min(cfg.MTU, 1280)
+	return newWarpNetstack(ctx, cfg)
+}
+
+func newWarpNetstack(ctx context.Context, cfg WireGuardConfig) (*device.Device, *netstack.Net, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
@@ -886,7 +892,7 @@ func startTempWarpNetstack(ctx context.Context, cfg WireGuardConfig) (*device.De
 		}
 	}
 	mtu := cfg.MTU
-	if mtu <= 0 || mtu > 1280 {
+	if mtu <= 0 {
 		mtu = 1280
 	}
 	netTun, tnet, err := netstack.CreateNetTUN(
@@ -1126,7 +1132,6 @@ func probeProtonThroughWarp(
 	}
 	// Even with URL tests off, require an authenticated WireGuard handshake.
 	// Persistent keepalive on Up initiates it without contacting any website.
-	const key = "last_handshake_time_sec="
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 	for {
@@ -1134,14 +1139,8 @@ func probeProtonThroughWarp(
 		case <-ctx.Done():
 			return -1, ctx.Err()
 		case <-ticker.C:
-			ipc, e := dev.IpcGet()
-			if e != nil {
-				return -1, e
-			}
-			for line := range strings.SplitSeq(ipc, "\n") {
-				if sec, ok := strings.CutPrefix(line, key); ok && sec != "" && sec != "0" {
-					return -1, nil
-				}
+			if done, err := handshakeDone(dev); err != nil || done {
+				return -1, err
 			}
 		}
 	}
@@ -1172,7 +1171,7 @@ func (e *VpnEngine) PrepareChainWarpProton(reqJSON string) string {
 
 	e.Stop()
 
-	rootCtx, rootCancel := context.WithTimeout(context.Background(), 90*time.Second)
+	rootCtx, rootCancel := context.WithTimeout(context.Background(), warpHopBudget+90*time.Second)
 	e.mu.Lock()
 	e.attemptID++
 	myID := e.attemptID
@@ -1216,7 +1215,8 @@ func (e *VpnEngine) PrepareChainWarpProton(reqJSON string) string {
 
 	// Phase 1: Establish Hop-1 WARP netstack (WireGuard or MASQUE)
 	if req.UseMasque {
-		dialCtx, dialCancel := context.WithTimeout(rootCtx, 25*time.Second)
+		req.MasqueConfig.onDial = func(index, total int, node string) { e.setWarpHopPhase(myID, index, total, node) }
+		dialCtx, dialCancel := context.WithTimeout(rootCtx, warpHopBudget)
 		ms, merr := startMasqueNetstack(dialCtx, req.MasqueConfig, target)
 		dialCancel()
 		if merr != nil {
@@ -1239,85 +1239,21 @@ func (e *VpnEngine) PrepareChainWarpProton(reqJSON string) string {
 		e.pendingMasque = mSess
 		e.mu.Unlock()
 	} else {
-		warpCfg := req.WarpConfig
-		if warpCfg.MTU <= 0 || warpCfg.MTU > 1360 || warpCfg.MTU < 1340 {
-			warpCfg.MTU = 1360
-		}
-		uapi, err := buildWireGuardUAPI(warpCfg)
+		// Room for the MTU of 1280 inside hop 2.
+		req.WarpConfig.MTU = 1360
+		var err error
+		dev, tnet, hop1Endpoint, err = e.dialWarpHop(rootCtx, myID, req.WarpConfig)
 		if err != nil {
 			cleanupPending(nil)
+			if errors.Is(err, context.Canceled) {
+				return marshalResp(ChainProtonResponse{Error: "连接已取消"})
+			}
 			e.setFailed(myID, err.Error())
 			return marshalResp(ChainProtonResponse{Error: err.Error()})
 		}
-
-		localV4 := netip.MustParseAddr("172.16.0.2")
-		if warpCfg.AddressV4 != "" {
-			if p, perr := netip.ParseAddr(strings.TrimSpace(warpCfg.AddressV4)); perr == nil {
-				localV4 = p
-			}
-		}
-		localAddrs := []netip.Addr{localV4}
-		if warpCfg.AddressV6 != "" {
-			if p6, perr := netip.ParseAddr(strings.TrimSpace(warpCfg.AddressV6)); perr == nil {
-				localAddrs = append(localAddrs, p6)
-			}
-		}
-
-		netTun, netObj, err := netstack.CreateNetTUN(
-			localAddrs,
-			[]netip.Addr{netip.MustParseAddr("1.1.1.1"), netip.MustParseAddr("8.8.8.8")},
-			warpCfg.MTU,
-		)
-		if err != nil {
-			cleanupPending(nil)
-			msg := fmt.Sprintf("创建 WARP netstack 失败: %v", err)
-			e.setFailed(myID, msg)
-			return marshalResp(ChainProtonResponse{Error: msg})
-		}
-		tnet = netObj
-
-		bind := NewWarpBind(conn.NewDefaultBind(), warpCfg.Reserved, warpCfg.awgOptions())
-		dev = device.NewDevice(netTun, bind, device.NewLogger(device.LogLevelError, "(vegsh-warp-hop1) "))
-		e.mu.Lock()
-		if e.attemptID != myID {
-			e.mu.Unlock()
-			cleanupPending(dev)
-			return marshalResp(ChainProtonResponse{Error: "连接已取消"})
-		}
-		e.pendingDev = dev
-		e.mu.Unlock()
-
-		if err := dev.IpcSet(uapi); err != nil {
-			cleanupPending(dev)
-			msg := fmt.Sprintf("WARP 配置失败: %v", err)
-			e.setFailed(myID, msg)
-			return marshalResp(ChainProtonResponse{Error: msg})
-		}
-		if err := dev.Up(); err != nil {
-			cleanupPending(dev)
-			msg := fmt.Sprintf("WARP 启动失败: %v", err)
-			e.setFailed(myID, msg)
-			return marshalResp(ChainProtonResponse{Error: msg})
-		}
 	}
 
-	if !req.UseMasque {
-		probeCtx, probeCancel := context.WithTimeout(rootCtx, 5*time.Second)
-		probeConn, probeErr := tnet.DialContext(probeCtx, "tcp", "1.1.1.1:443")
-		probeCancel()
-		if probeErr != nil {
-			cleanupPending(dev)
-			if e.isAborted(myID) || rootCtx.Err() != nil {
-				return marshalResp(ChainProtonResponse{Error: "连接已取消"})
-			}
-			msg := fmt.Sprintf("第1跳 WARP (%s) 无响应，请检查网络或切换节点", hop1Endpoint)
-			e.setFailed(myID, msg)
-			return marshalResp(ChainProtonResponse{Error: msg})
-		}
-		_ = probeConn.Close()
-	}
-
-	// Phase 2: Ensure Proton guest account & certificate are valid (through Hop-1 WARP!)
+	// Phase 2: Refresh the Proton guest account and certificate through hop 1.
 	acc := req.Account
 	var updatedAcc *ProtonGuestAccount
 	var updatedServers []ProtonServerNode
@@ -1426,7 +1362,7 @@ func (e *VpnEngine) PrepareChainWarpProton(reqJSON string) string {
 			continue
 		}
 
-		// Verified! Keep Hop-1 WARP ready for AttachTunToProton
+		// Keep hop 1 open for AttachTunToProton.
 		e.mu.Lock()
 		if e.attemptID != myID {
 			e.mu.Unlock()
@@ -1452,6 +1388,7 @@ func (e *VpnEngine) PrepareChainWarpProton(reqJSON string) string {
 		win := cand
 		return marshalResp(ChainProtonResponse{
 			Masque:         selectedMasque,
+			WarpEndpoint:   hop1Endpoint,
 			OK:             true,
 			AssignedIP:     protonTunnelIPv4,
 			SelectedIndex:  trial.sourceIndex,
@@ -1512,6 +1449,10 @@ func (e *VpnEngine) AttachTunToProton(tunFd int, reqJSON string) error {
 	}
 
 	mux, muxErr := NewTunnelMux("10.2.0.2", "", protonMTU(warpNet))
+	if mux != nil {
+		// The servers Android uses in this mode.
+		mux.resolver = newTunnelResolver(mux.tnet, "10.2.0.1", "1.1.1.1")
+	}
 	var protonTun tun.Device = tunDev
 	// Ad blocking needs the wrapper even if the internal netstack failed.
 	if mux != nil || adDNS.Load() != nil {

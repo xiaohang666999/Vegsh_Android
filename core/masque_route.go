@@ -40,9 +40,12 @@ func startMasqueNetstack(ctx context.Context, cfg MasqueConfig, target *connecti
 	if len(dialer.targets) == 1 {
 		timeout = 8 * time.Second
 	}
-	for _, option := range dialer.targets {
+	for i, option := range dialer.targets {
 		if ctx.Err() != nil {
 			break
+		}
+		if cfg.onDial != nil {
+			cfg.onDial(i, len(dialer.targets), option.Endpoint)
 		}
 		session, err := dialer.dial(ctx, option, timeout)
 		if err != nil {

@@ -114,7 +114,7 @@ func (b *warpProbeBind) Close() error {
 
 const maxWarpVerifiers = 24
 
-// Quick refresh samples the existing WARP port list across IPs rather than
+// Quick refresh samples the WARP port list across IPs rather than
 // waiting for all 14 timeouts at each non-responsive address. Full scans
 // keep every configured port and their normal timeout. Both modes remember
 // a working port for this scan only, independently for each address family.
@@ -193,8 +193,8 @@ func (p *warpPortPlan) find(ctx context.Context, ip string, h *warpHandshake, re
 		if ctx.Err() != nil {
 			break
 		}
-		// A single successful round trip is the measured latency. Another
-		// identical request used to block publication on an unrelated loss.
+		// A single successful round trip is the measured latency. A second
+		// request would only delay the result.
 		rtt, ok := probeWarpEndpoint(ctx, ip, p.ports[slot], h, reserved, timeout)
 		if ok {
 			p.preferred[family].Store(int32(slot + 1))

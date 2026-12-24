@@ -82,7 +82,7 @@ class ProtonRepository(private val store: PrefsStore) {
         val snap = VpnRuntimeState.snapshot.value
         val active = requireActiveWarp || snap.hasActiveWarp
         check(if (active) snap.hasActiveWarp else snap.allowsTemporaryWarp) { "VPN 连接已变更" }
-        check(preferredRoute == null || preferredRoute.isMasque == (protocol == WarpTransportProtocol.MASQUE)) {
+        check(preferredRoute == null || preferredRoute.isMasque == protocol.isMasque) {
             "WARP 协议已变更，请重新验证"
         }
         val request = ProtonGuestRequest(
@@ -101,7 +101,7 @@ class ProtonRepository(private val store: PrefsStore) {
             currentCoroutineContext().ensureActive()
             return finishRequest(resp, null, true)
         }
-        if (protocol == WarpTransportProtocol.MASQUE) {
+        if (protocol.isMasque) {
             val resp = warpRepo.withTemporaryMasque(preferredRoute) { config ->
                 NativeVpnCore.registerOrRefreshProtonGuestParsed(request.copy(masqueConfig = config))
             }
@@ -115,9 +115,9 @@ class ProtonRepository(private val store: PrefsStore) {
         }
         val account = store.getWarpAccount() ?: warpRepo.registerAccount().getOrNull()
         val configs: List<WireGuardNativeConfig?> = when {
-            preferredRoute != null -> listOf(checkNotNull(account) { "WARP 账号已失效" }.forRequest(preferredRoute.endpoint))
+            preferredRoute != null -> listOf(checkNotNull(account) { "WARP 账号已失效" }.forRequest(preferredRoute.endpoint, protocol))
             account == null -> listOf(null)
-            else -> collectCandidateWarpEndpoints(protocol).map { account.forRequest(it) }
+            else -> collectCandidateWarpEndpoints(protocol).map { account.forRequest(it, protocol) }
         }
         var lastError = ""
         for (config in configs) {

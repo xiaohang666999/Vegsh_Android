@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Sits in its own row below the page, so it never covers a control. See ReconnectNotice.kt. -->
+<TextView xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:layout_marginHorizontal="16dp"
+    android:layout_marginVertical="8dp"
+    android:accessibilityLiveRegion="polite"
+    android:background="@drawable/bg_reconnect_notice"
+    android:drawablePadding="8dp"
+    android:gravity="center_vertical"
+    android:paddingHorizontal="14dp"
+    android:paddingVertical="10dp"
+    android:text="设置已保存，重新连接 VPN 时生效"
+    android:textColor="@color/bg_primary"
+    android:textSize="14sp"
+    android:textStyle="bold"
+    android:visibility="gone"
+    app:drawableStartCompat="@drawable/ic_geo_info"
+    app:drawableTint="@color/bg_primary" />

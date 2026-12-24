@@ -67,6 +67,7 @@ class GeoRouteDialogFragment : DialogFragment() {
         val dir = GeoRules.directory(app)
 
         views.toolbarGeo.setNavigationOnClickListener { dismiss() }
+        viewLifecycleOwner.bindReconnectNotice(views.reconnectNotice.root, store)
         val header = HeaderAdapter(
             initialQuery = query.value,
             onQuery = { query.value = it },

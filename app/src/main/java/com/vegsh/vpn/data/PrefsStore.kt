@@ -4,11 +4,14 @@ import android.content.Context
 import android.content.SharedPreferences
 import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
 
 class PrefsStore(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences("vegsh_prefs", Context.MODE_PRIVATE)
@@ -69,14 +72,14 @@ class PrefsStore(context: Context) {
     }
 
     private fun warpKey(key: String, protocol: WarpTransportProtocol = getWarpProtocol()): String =
-        if (protocol == WarpTransportProtocol.MASQUE) "masque_$key" else key
+        if (protocol.isMasque) "masque_$key" else key
 
     fun getWarpNodes(protocol: WarpTransportProtocol = getWarpProtocol()): List<WarpEndpoint> {
         val raw = prefs.getString(warpKey(KEY_WARP_NODES, protocol), null) ?: return emptyList()
         return try {
             val type = object : TypeToken<List<WarpEndpoint>>() {}.type
             val list: List<WarpEndpoint> = gson.fromJson(raw, type) ?: emptyList()
-            val filter = if (protocol == WarpTransportProtocol.MASQUE) masqueFilter() else null
+            val filter = if (protocol.isMasque) masqueFilter() else null
             list.filter { filter?.accepts(it) ?: protocol.accepts(it) }.distinctBy { it.nodeKey }
         } catch (_: Exception) {
             emptyList()
@@ -90,17 +93,11 @@ class PrefsStore(context: Context) {
 
     fun getWarpScanScope(protocol: WarpTransportProtocol = getWarpProtocol()): String {
         val scope = prefs.getString(warpKey(KEY_WARP_SCAN_SCOPE, protocol), null)
-        if (protocol != WarpTransportProtocol.MASQUE) return scope ?: "all"
-        return when (scope) {
-            "all", "ipv6" -> scope
-            else -> "dual"
-        }
+        return scope?.takeIf { it in WARP_SCOPES } ?: if (protocol.isMasque) "dual" else "all"
     }
 
     fun setWarpScanScope(scope: String) {
-        val protocol = getWarpProtocol()
-        if (protocol == WarpTransportProtocol.MASQUE && scope !in listOf("all", "ipv6", "dual")) return
-        prefs.edit().putString(warpKey(KEY_WARP_SCAN_SCOPE, protocol), scope).apply()
+        if (scope in WARP_SCOPES) prefs.edit().putString(warpKey(KEY_WARP_SCAN_SCOPE), scope).apply()
     }
 
     internal fun masqueFilter(): MasqueFilter {
@@ -116,7 +113,7 @@ class PrefsStore(context: Context) {
         prefs.edit().putString(KEY_MASQUE_TRANSPORT, transport).apply()
     }
 
-    // Keep the old switch key so upgrades respect an existing opt-out.
+    // Controls the connectivity test of WARP node refreshes. Connecting never runs it.
     fun isConnectivityCheckEnabled(): Boolean = prefs.getBoolean(KEY_CONNECTIVITY_CHECK, true)
 
     fun setConnectivityCheckEnabled(enabled: Boolean) {
@@ -131,18 +128,9 @@ class PrefsStore(context: Context) {
         return url
     }
 
-    fun activeConnectivityUrl(): String? = if (isConnectivityCheckEnabled()) getConnectivityUrl() else null
-
-    // The home page status dot probes this URL whether or not the connect-time
-    // check is enabled. A new URL applies without reconnecting.
-    fun connectivityUrlChanges(): Flow<String> = callbackFlow {
-        val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-            if (key == KEY_CONNECTIVITY_URL || key == null) trySend(getConnectivityUrl())
-        }
-        prefs.registerOnSharedPreferenceChangeListener(listener)
-        trySend(getConnectivityUrl())
-        awaitClose { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
-    }.conflate().distinctUntilChanged()
+    // The home page status dot probes this URL whether or not the switch is on.
+    // A new URL applies without reconnecting.
+    fun connectivityUrlChanges(): Flow<String> = changes(setOf(KEY_CONNECTIVITY_URL), ::getConnectivityUrl)
 
     fun isAutoLowestWarp(protocol: WarpTransportProtocol = getWarpProtocol()): Boolean =
         prefs.getBoolean(warpKey(KEY_AUTO_LOWEST_WARP, protocol), true)
@@ -333,14 +321,36 @@ class PrefsStore(context: Context) {
         prefs.edit().putStringSet(KEY_DIRECT_COUNTRIES, codes).apply()
     }
 
-    fun directCountryChanges(): Flow<Set<String>> = callbackFlow {
+    fun directCountryChanges(): Flow<Set<String>> = changes(setOf(KEY_DIRECT_COUNTRIES), ::getDirectCountries)
+
+    fun getPerAppRules(): PerAppRules = perAppRules(getPerAppMode(), getCheckedPackages())
+
+    fun getTunnelSettings(mode: ProxyMode = getProxyMode()) = TunnelSettings(
+        mode = mode,
+        warp = if (mode.usesWarpNodes()) getWarpChoice() else null,
+        vpnGateNode = if (mode.usesVpnGateNode()) getSelectedVpnGateNode()?.nodeKey else null,
+        perApp = getPerAppRules(),
+        filtersDns = isAdBlockEnabled() || getDirectCountries().any { it in GeoRules.DOMAIN_CATEGORIES }
+    )
+
+    private fun getWarpChoice(): WarpChoice {
+        val protocol = getWarpProtocol()
+        val pinned = if (isAutoLowestWarp(protocol)) null else getManualWarpNode(protocol)?.displayName
+        return WarpChoice(protocol, pinned, if (protocol.isMasque && pinned == null) masqueFilter() else null)
+    }
+
+    // Reads stored nodes, so it stays off the main thread.
+    fun tunnelSettingsChanges(): Flow<TunnelSettings> =
+        changes(TUNNEL_SETTING_KEYS) { getTunnelSettings() }.flowOn(Dispatchers.Default)
+
+    private fun <T> changes(keys: Set<String>, read: () -> T): Flow<T> = callbackFlow {
         val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-            if (key == KEY_DIRECT_COUNTRIES || key == null) trySend(getDirectCountries())
+            if (key == null || key in keys) trySend(Unit)
         }
         prefs.registerOnSharedPreferenceChangeListener(listener)
-        trySend(getDirectCountries())
+        trySend(Unit)
         awaitClose { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
-    }.conflate().distinctUntilChanged()
+    }.conflate().map { read() }.distinctUntilChanged()
 
     fun getLanProxyPort(): Int {
         val p = prefs.getInt(KEY_LAN_PROXY_PORT, DEFAULT_LAN_PROXY_PORT)
@@ -362,6 +372,7 @@ class PrefsStore(context: Context) {
         private const val KEY_WARP_HELPER_ACCOUNT = "warp_helper_account"
         private const val KEY_WARP_NODES = "warp_nodes"
         private const val KEY_WARP_SCAN_SCOPE = "warp_scan_scope"
+        private val WARP_SCOPES = setOf("all", "ipv6", "dual")
         private const val KEY_CONNECTIVITY_CHECK = "google_connectivity_check_enabled"
         private const val KEY_CONNECTIVITY_URL = "connectivity_url"
         private const val KEY_AUTO_LOWEST_WARP = "auto_lowest_warp"
@@ -380,5 +391,15 @@ class PrefsStore(context: Context) {
         private const val KEY_LAN_PROXY_PORT = "lan_proxy_port"
         private const val KEY_AD_BLOCK_ENABLED = "ad_block_enabled"
         private const val KEY_DIRECT_COUNTRIES = "direct_countries"
+
+        /** Everything [getTunnelSettings] reads. */
+        private val TUNNEL_SETTING_KEYS = setOf(
+            KEY_PROXY_MODE, KEY_WARP_PROTOCOL,
+            KEY_AUTO_LOWEST_WARP, "masque_$KEY_AUTO_LOWEST_WARP",
+            KEY_MANUAL_WARP_NODE, "masque_$KEY_MANUAL_WARP_NODE",
+            "masque_$KEY_WARP_SCAN_SCOPE", KEY_MASQUE_TRANSPORT,
+            KEY_SELECTED_VPNGATE, KEY_PER_APP_MODE, KEY_CHECKED_PACKAGES,
+            KEY_AD_BLOCK_ENABLED, KEY_DIRECT_COUNTRIES
+        )
     }
 }

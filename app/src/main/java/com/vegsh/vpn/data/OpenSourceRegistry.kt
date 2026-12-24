@@ -40,7 +40,7 @@ object OpenSourceRegistry {
         ),
         OpenSourceItem(
             name = "uTLS (refraction-networking/utls)",
-            role = "minivpn 依赖的 TLS 控制通道握手实现",
+            role = "OpenVPN、MASQUE 伪装与 SSTP 的浏览器指纹 TLS 握手实现",
             license = "BSD-3-Clause License",
             url = "https://github.com/refraction-networking/utls"
         ),

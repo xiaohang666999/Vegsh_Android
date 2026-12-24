@@ -27,4 +27,8 @@
         android:paddingEnd="18dp"
         android:paddingBottom="16dp"
         app:layoutManager="androidx.recyclerview.widget.LinearLayoutManager" />
+
+    <include
+        android:id="@+id/reconnectNotice"
+        layout="@layout/view_reconnect_notice" />
 </LinearLayout>

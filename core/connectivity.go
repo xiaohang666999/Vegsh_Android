@@ -16,8 +16,8 @@ import (
 	"time"
 )
 
-// Kept as the default for requests from existing clients. An invalid custom
-// address is an error, never permission to contact a different site.
+// Used when a request has no URL. An invalid custom address is an error, never
+// permission to contact a different site.
 const defaultConnectivityURL = "http://cp.cloudflare.com/generate_204"
 const defaultConnectivityFallbackIP = "104.16.132.229"
 
@@ -35,6 +35,10 @@ type connectivityTarget struct {
 
 type probeDialer interface {
 	DialContext(context.Context, string, string) (net.Conn, error)
+}
+
+type hostResolver interface {
+	LookupHost(context.Context, string) ([]string, error)
 }
 
 func parseConnectivityURL(raw string) (*connectivityTarget, error) {
@@ -96,7 +100,7 @@ func parseConnectivityURL(raw string) (*connectivityTarget, error) {
 
 // resolve keeps node verification working when only DNS misbehaves: the default
 // URL falls back to a fixed Cloudflare address.
-func (t *connectivityTarget) resolve(ctx context.Context, resolver *net.Resolver) (string, error) {
+func (t *connectivityTarget) resolve(ctx context.Context, resolver hostResolver) (string, error) {
 	ip, err := t.lookup(ctx, resolver)
 	if err != nil && t.stock && resolver != nil && ctx.Err() == nil {
 		return defaultConnectivityFallbackIP, nil
@@ -106,7 +110,7 @@ func (t *connectivityTarget) resolve(ctx context.Context, resolver *net.Resolver
 
 // The caller chooses a resolver on the actual route, not the Android default
 // network. Some inner tunnels are IPv4-only, so prefer an A record.
-func (t *connectivityTarget) lookup(ctx context.Context, resolver *net.Resolver) (string, error) {
+func (t *connectivityTarget) lookup(ctx context.Context, resolver hostResolver) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -151,6 +155,18 @@ func (t *connectivityTarget) probe(ctx context.Context, d probeDialer, ip string
 		return -1, fmt.Errorf("无法连接测试网址: %w", err)
 	}
 	return t.check(ctx, c, start, strict204)
+}
+
+// reachable is the check behind the status dot. Any page of a custom address
+// shows that the tunnel works, a redirect included; the default one must
+// answer exactly 204.
+func (t *connectivityTarget) reachable(ctx context.Context, d probeDialer, ip string) (int64, error) {
+	ms, err := t.probe(ctx, d, ip, true)
+	var status httpStatusError
+	if !t.stock && errors.As(err, &status) && status.code >= 200 && status.code < 400 {
+		return status.ms, nil
+	}
+	return ms, err
 }
 
 func (t *connectivityTarget) probeInTunnel(ctx context.Context, d probeDialer, strict204 bool) (int64, error) {
@@ -201,8 +217,90 @@ func (t *connectivityTarget) check(ctx context.Context, raw net.Conn, start time
 	// Preserve stricter checks of the default 204 endpoint on exit nodes.
 	// A user-selected URL can also be a simple page returning 200.
 	allowOK := !strict204 || !t.stock
+	elapsed := max(1, time.Since(start).Milliseconds())
 	if code != http.StatusNoContent && !(allowOK && code == http.StatusOK) {
-		return -1, fmt.Errorf("连通性测试返回 HTTP %d", code)
+		return -1, httpStatusError{code, elapsed}
 	}
-	return max(1, time.Since(start).Milliseconds()), nil
+	return elapsed, nil
+}
+
+type httpStatusError struct {
+	code int
+	ms   int64
+}
+
+func (e httpStatusError) Error() string { return fmt.Sprintf("连通性测试返回 HTTP %d", e.code) }
+
+// tunnelResolver asks the DNS servers of a tunnel in turn. A lost UDP packet
+// must not look like an outage, so it moves on after a short wait.
+type tunnelResolver []*net.Resolver
+
+const dnsRetryDelay = 700 * time.Millisecond
+
+func newTunnelResolver(d probeDialer, servers ...string) tunnelResolver {
+	r := make(tunnelResolver, 0, len(servers))
+	for _, server := range servers {
+		address := net.JoinHostPort(server, "53")
+		r = append(r, &net.Resolver{
+			PreferGo: true,
+			Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				if strings.HasPrefix(network, "udp") {
+					network = "udp"
+				} else {
+					network = "tcp"
+				}
+				query, err := d.DialContext(ctx, network, address)
+				if err == nil {
+					// Interrupts a pending read as soon as another answer is in.
+					context.AfterFunc(ctx, func() { _ = query.Close() })
+				}
+				return query, err
+			},
+		})
+	}
+	return r
+}
+
+func (r tunnelResolver) LookupHost(ctx context.Context, host string) ([]string, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	type answer struct {
+		ips []string
+		err error
+	}
+	limit := 2 * len(r)
+	answers := make(chan answer, limit)
+	asked := 0
+	ask := func() {
+		server := r[asked%len(r)]
+		asked++
+		go func() {
+			ips, err := server.LookupHost(ctx, host)
+			answers <- answer{ips, err}
+		}()
+	}
+	ask()
+	next := time.NewTicker(dnsRetryDelay)
+	defer next.Stop()
+	for failed := 0; ; {
+		select {
+		case a := <-answers:
+			var dnsErr *net.DNSError
+			if a.err == nil || (errors.As(a.err, &dnsErr) && dnsErr.IsNotFound) {
+				return a.ips, a.err
+			}
+			if failed++; failed == limit {
+				return nil, a.err
+			}
+			if failed == asked {
+				ask()
+			}
+		case <-next.C:
+			if asked < limit {
+				ask()
+			}
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 }

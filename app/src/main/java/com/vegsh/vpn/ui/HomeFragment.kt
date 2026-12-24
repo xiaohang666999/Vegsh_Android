@@ -1,10 +1,13 @@
 package com.vegsh.vpn.ui
 
 import android.os.Bundle
+import android.view.Gravity
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Toast
+import androidx.appcompat.view.ContextThemeWrapper
+import androidx.appcompat.widget.PopupMenu
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.Fragment
 import androidx.lifecycle.Lifecycle
@@ -50,6 +53,7 @@ class HomeFragment : Fragment() {
     private var isCheckingUpdate: Boolean = false
     private var isBusyProton: Boolean = false
     private var guestWaitJob: Job? = null
+    private var protocolMenu: PopupMenu? = null
     private var lastRenderedState: ConnectionState? = null
     private var lastRenderedExitNode: String? = null
 
@@ -138,57 +142,61 @@ class HomeFragment : Fragment() {
     override fun onResume() {
         super.onResume()
         syncModeRadioChecked(store.getProxyMode())
-        syncProtocolToggle(store.getWarpProtocol())
+        showProtocol(store.getWarpProtocol())
         refreshAccountCard()
         refreshProtonCard(store.getProtonAccount(), store.getCachedProtonServers(), store.getSelectedProtonServer())
         refreshTopologyAndPerApp()
     }
 
     private fun setupProtocolSelector() {
-        syncProtocolToggle(store.getWarpProtocol())
+        showProtocol(store.getWarpProtocol())
+        binding.btnWarpProtocol.setOnClickListener { openProtocolMenu(it) }
+    }
 
-        binding.toggleWarpProtocol.addOnButtonCheckedListener { _, checkedId, isChecked ->
-            if (!isChecked) return@addOnButtonCheckedListener
-            val proto = when (checkedId) {
-                R.id.btnProtoAwg -> WarpTransportProtocol.AWG
-                R.id.btnProtoMasque -> WarpTransportProtocol.MASQUE
-                else -> WarpTransportProtocol.WIREGUARD
-            }
-            if (store.getWarpProtocol() != proto) {
-                val snap = VpnRuntimeState.snapshot.value
-                val changesMasque = proto == WarpTransportProtocol.MASQUE || store.getWarpProtocol() == WarpTransportProtocol.MASQUE
-                if (changesMasque && (!snap.allowsTemporaryWarp || guestWaitJob?.isActive == true || isBusyProton)) {
-                    syncProtocolToggle(store.getWarpProtocol())
-                    Toast.makeText(requireContext(), "请先结束当前连接或验证，再切换 WARP 协议", Toast.LENGTH_SHORT).show()
-                    return@addOnButtonCheckedListener
-                }
-                WarpScanCoordinator.changeProtocol(store, proto)
-            }
-            refreshAccountCard()
-            refreshTopologyAndPerApp()
-            if (VpnRuntimeState.snapshot.value.state == ConnectionState.DISCONNECTED) {
-                binding.tvStatusText.text = disconnectedStatusText()
-            }
+    private fun openProtocolMenu(anchor: View) {
+        protocolMenu?.dismiss()
+        val menu = PopupMenu(ContextThemeWrapper(anchor.context, R.style.ThemeOverlay_Vegsh_Menu), anchor, Gravity.END)
+        val current = store.getWarpProtocol()
+        WarpTransportProtocol.entries.forEach { proto ->
+            menu.menu.add(0, proto.ordinal, proto.ordinal, proto.label).isChecked = proto == current
+        }
+        menu.menu.setGroupCheckable(0, true, true)
+        menu.setOnMenuItemClickListener { item ->
+            selectProtocol(WarpTransportProtocol.entries[item.itemId])
+            true
+        }
+        menu.setOnDismissListener { if (protocolMenu === it) protocolMenu = null }
+        protocolMenu = menu
+        menu.show()
+    }
+
+    private fun selectProtocol(proto: WarpTransportProtocol) {
+        val current = store.getWarpProtocol()
+        if (proto == current) return
+        val snap = VpnRuntimeState.snapshot.value
+        val changesMasque = proto.isMasque || current.isMasque
+        if (changesMasque && (!snap.allowsTemporaryWarp || guestWaitJob?.isActive == true || isBusyProton)) {
+            Toast.makeText(requireContext(), "请先结束当前连接或验证，再切换 WARP 协议", Toast.LENGTH_SHORT).show()
+            return
+        }
+        WarpScanCoordinator.changeProtocol(store, proto)
+        showProtocol(proto)
+        refreshAccountCard()
+        refreshTopologyAndPerApp()
+        if (snap.state == ConnectionState.DISCONNECTED) {
+            binding.tvStatusText.text = disconnectedStatusText()
         }
     }
 
-    private fun syncProtocolToggle(protocol: WarpTransportProtocol) {
-        val targetId = when (protocol) {
-            WarpTransportProtocol.AWG -> R.id.btnProtoAwg
-            WarpTransportProtocol.MASQUE -> R.id.btnProtoMasque
-            WarpTransportProtocol.WIREGUARD -> R.id.btnProtoWireGuard
-        }
-        if (binding.toggleWarpProtocol.checkedButtonId != targetId) {
-            binding.toggleWarpProtocol.check(targetId)
-        }
+    private fun showProtocol(protocol: WarpTransportProtocol) {
+        binding.btnWarpProtocol.text = protocol.label
+        binding.btnWarpProtocol.contentDescription = "传输协议：${protocol.label}"
     }
 
     private fun disconnectedStatusText(): String {
-        return when (store.getWarpProtocol()) {
-            WarpTransportProtocol.AWG -> "未连接 · AWG 协议"
-            WarpTransportProtocol.MASQUE -> "未连接 · MASQUE 协议"
-            WarpTransportProtocol.WIREGUARD -> "未连接 · WireGuard 协议"
-        }
+        val mode = store.getProxyMode()
+        val label = if (mode.usesWarpNodes()) store.getWarpProtocol().label else mode.protocolDesc
+        return "未连接 · $label 协议"
     }
 
     private fun setupModeSelector() {
@@ -199,10 +207,14 @@ class HomeFragment : Fragment() {
                 R.id.rbChainWarpVpnGate -> ProxyMode.CHAIN_WARP_VPNGATE
                 R.id.rbChainWarpProton -> ProxyMode.CHAIN_WARP_PROTON
                 R.id.rbVpnGateDirect -> ProxyMode.VPNGATE_DIRECT
+                R.id.rbVpnGateSstp -> ProxyMode.VPNGATE_SSTP
                 else -> ProxyMode.WARP_DIRECT
             }
             store.setProxyMode(mode)
             refreshTopologyAndPerApp()
+            if (VpnRuntimeState.snapshot.value.state == ConnectionState.DISCONNECTED) {
+                binding.tvStatusText.text = disconnectedStatusText()
+            }
         }
     }
 
@@ -212,6 +224,7 @@ class HomeFragment : Fragment() {
             ProxyMode.CHAIN_WARP_VPNGATE -> R.id.rbChainWarpVpnGate
             ProxyMode.CHAIN_WARP_PROTON -> R.id.rbChainWarpProton
             ProxyMode.VPNGATE_DIRECT -> R.id.rbVpnGateDirect
+            ProxyMode.VPNGATE_SSTP -> R.id.rbVpnGateSstp
         }
         if (binding.rgProxyMode.checkedRadioButtonId != targetId) {
             binding.rgProxyMode.check(targetId)
@@ -223,7 +236,7 @@ class HomeFragment : Fragment() {
         binding.btnRegisterWarp.isEnabled = false
         binding.btnRegisterWarp.text = "注册中…"
         viewLifecycleOwner.lifecycleScope.launch {
-            if (proto == WarpTransportProtocol.MASQUE) {
+            if (proto.isMasque) {
                 val res = warpRepo.registerMasqueAccount(force = true)
                 if (_binding == null) return@launch
                 binding.btnRegisterWarp.isEnabled = true
@@ -396,8 +409,8 @@ class HomeFragment : Fragment() {
     private fun refreshAccountCard() {
         val proto = store.getWarpProtocol()
         binding.btnRegisterWarp.isEnabled = !WarpScanCoordinator.state.value.isScanning &&
-            (proto != WarpTransportProtocol.MASQUE || VpnRuntimeState.snapshot.value.allowsTemporaryWarp)
-        if (proto == WarpTransportProtocol.MASQUE) {
+            (!proto.isMasque || VpnRuntimeState.snapshot.value.allowsTemporaryWarp)
+        if (proto.isMasque) {
             binding.tvWarpAccountTitle.text = "Cloudflare WARP MASQUE 账号"
             val account: MasqueAccount? = store.getMasqueAccount()
             if (account == null || !account.isValid) {
@@ -501,7 +514,7 @@ class HomeFragment : Fragment() {
                 append(" · ${best.rttMs} ms")
                 if (autoLowest) append(" · 自动最低延迟")
             }
-            proto == WarpTransportProtocol.MASQUE -> "等待 MASQUE 选点"
+            proto.isMasque -> "等待 MASQUE 选点"
             else -> "暂无可用节点"
         }
 
@@ -519,14 +532,15 @@ class HomeFragment : Fragment() {
             ProxyMode.WARP_DIRECT -> "当前协议 · $protoLabel"
             ProxyMode.CHAIN_WARP_VPNGATE -> "链式协议 · $protoLabel → OpenVPN"
             ProxyMode.CHAIN_WARP_PROTON -> "链式协议 · $protoLabel → Proton WG"
-            ProxyMode.VPNGATE_DIRECT -> "隧道协议 · OpenVPN"
+            ProxyMode.VPNGATE_DIRECT, ProxyMode.VPNGATE_SSTP -> "隧道协议 · ${mode.protocolDesc}"
         }
 
         binding.tvRouteTopology.text = when (mode) {
             ProxyMode.WARP_DIRECT -> "路由链路：本机 → WARP [$warpDesc] ($protoLabel)"
             ProxyMode.CHAIN_WARP_VPNGATE -> "链式路由：本机 → WARP [$warpDesc] ($protoLabel) → VPNGate [$vgDesc]"
             ProxyMode.CHAIN_WARP_PROTON -> "链式路由：本机 → WARP [$warpDesc] ($protoLabel) → Proton [$protonDesc]"
-            ProxyMode.VPNGATE_DIRECT -> "直连路由：本机 → VPNGate [$vgDesc] (OpenVPN)"
+            ProxyMode.VPNGATE_DIRECT, ProxyMode.VPNGATE_SSTP ->
+                "直连路由：本机 → VPNGate [$vgDesc] (${mode.protocolDesc})"
         }
     }
 
@@ -633,6 +647,8 @@ class HomeFragment : Fragment() {
     override fun onDestroyView() {
         guestWaitJob?.cancel()
         guestWaitJob = null
+        protocolMenu?.dismiss()
+        protocolMenu = null
         lastRenderedState = null
         lastRenderedExitNode = null
         super.onDestroyView()

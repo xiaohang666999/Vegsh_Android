@@ -34,7 +34,7 @@ const (
 	wgLabelMAC1              = "mac1----"
 )
 
-// High-success WARP UDP ports tried first (especially effective on mobile 4G/5G NATs)
+// WARP UDP ports for a quick refresh
 var warpFastPorts = []int{
 	2408, 500, 1701, 4500, 854, 894, 908, 928, 1002, 2371, 3138, 4233, 7156, 8854,
 }
@@ -49,8 +49,9 @@ var warpDefaultPorts = []int{
 	8319, 8742, 8854, 8886,
 }
 
-// Verified active Cloudflare WARP 8.x.x.x subnets (AS13335)
-var warp8xCIDRs = []string{
+// Cloudflare WARP IPv4 ranges (AS13335). 162.159.193.0/24 is Zero Trust only
+// and does not reply to consumer WARP handshakes.
+var warpDefaultCIDRs = []string{
 	"8.6.112.0/24",
 	"8.34.70.0/24",
 	"8.34.146.0/24",
@@ -59,11 +60,6 @@ var warp8xCIDRs = []string{
 	"8.39.204.0/24",
 	"8.39.214.0/24",
 	"8.47.69.0/24",
-}
-
-// Classic Cloudflare WARP 162.159.x / 188.114.x subnets (100% verified active for consumer WARP;
-// note: 162.159.193.0/24 is Zero Trust only and does not reply to consumer WARP handshakes)
-var warpClassicCIDRs = []string{
 	"162.159.192.0/24",
 	"162.159.195.0/24",
 	"188.114.96.0/24",
@@ -72,11 +68,7 @@ var warpClassicCIDRs = []string{
 	"188.114.99.0/24",
 }
 
-// Default IPv4 scan includes ALL 14 globally verified active consumer WARP /24 subnets
-// (8x 8.x.x.x subnets + 2x 162.159.x subnets + 4x 188.114.x subnets)
-var warpDefaultCIDRs = append(append([]string{}, warp8xCIDRs...), warpClassicCIDRs...)
-
-// Cloudflare IATA airport code -> friendly Chinese city/region name
+// Cloudflare IATA airport code -> Chinese city/region name
 var coloNames = map[string]string{
 	"SIN": "新加坡",
 	"HKG": "香港",
@@ -123,8 +115,10 @@ type WarpScanRequest struct {
 	PeerPublicKey     string        `json:"peerPublicKey"`
 	AddressV4         string        `json:"addressV4"`
 	Reserved          []byte        `json:"reserved"`
+	AwgEnabled        bool          `json:"awgEnabled,omitempty"`
+	AwgQuic           bool          `json:"awgQuic,omitempty"`
 	CIDRs             []string      `json:"cidrs"`
-	Scope             string        `json:"scope"` // "all" (default), "only_8x", "classic", "ipv6", "dual"
+	Scope             string        `json:"scope"` // "all" (default), "ipv6", "dual"
 	Ports             []int         `json:"ports"`
 	FastPorts         bool          `json:"fastPorts"`
 	ProbeColo         bool          `json:"probeColo"`
@@ -292,6 +286,9 @@ func buildWireGuardHandshakeInitiation(localPriv, peerPub [32]byte, reserved []b
 // for a scan. Never reuse a packet, ephemeral key, timestamp or sender ID.
 type warpHandshake struct {
 	localPub, peerPub, shared, initial, chain, mac [32]byte
+	// Where plain WireGuard is filtered, discovery needs the same camouflage
+	// as the tunnel that will use the result.
+	awg AwgOptions
 }
 
 func newWarpHandshake(localPriv, peerPub [32]byte) (*warpHandshake, error) {
@@ -347,7 +344,7 @@ func (w *warpHandshake) packet(reserved []byte) ([]byte, uint32, error) {
 	}
 	encTimestamp := aead2.Seal(nil, zeroNonce[:], ts[:], h[:])
 
-	// Bytes [1..3] MUST be zero while computing MAC1; WARP reserved header is written AFTER MAC1.
+	// Bytes [1..3] are zero while computing MAC1; the WARP reserved header is written afterwards.
 	pkt := make([]byte, 148)
 	pkt[0] = 1
 
@@ -462,34 +459,27 @@ func probeWarpEndpoint(ctx context.Context, ip string, port int, handshakes *war
 		return 0, false
 	}
 	_ = c.SetDeadline(time.Now().Add(timeout))
+	for _, decoy := range handshakes.awg.decoys() {
+		_, _ = c.Write(decoy)
+	}
 	start := time.Now()
 	if _, err := c.Write(pkt); err != nil {
 		return 0, false
 	}
 
+	// Skip anything that does not answer this handshake.
 	resp := make([]byte, 256)
-	n, err := c.Read(resp)
-	if err != nil || ctx.Err() != nil {
-		return 0, false
-	}
-	rtt := time.Since(start).Milliseconds()
-	if rtt < 1 {
-		rtt = 1
-	}
-
-	if n == 92 && resp[0] == 2 {
-		recvIdx := binary.LittleEndian.Uint32(resp[8:12])
-		if recvIdx == senderIdx {
-			return rtt, true
+	for {
+		n, err := c.Read(resp)
+		if err != nil || ctx.Err() != nil {
+			return 0, false
+		}
+		answered := (n == 92 && resp[0] == 2 && binary.LittleEndian.Uint32(resp[8:12]) == senderIdx) ||
+			(n == 64 && resp[0] == 3 && binary.LittleEndian.Uint32(resp[4:8]) == senderIdx)
+		if answered {
+			return max(1, time.Since(start).Milliseconds()), true
 		}
 	}
-	if n == 64 && resp[0] == 3 {
-		recvIdx := binary.LittleEndian.Uint32(resp[4:8])
-		if recvIdx == senderIdx {
-			return rtt, true
-		}
-	}
-	return 0, false
 }
 
 // Do not re-initiate on the same peer inside the WireGuard 20ms window.
@@ -515,7 +505,7 @@ func (c warpCandidate) wait(ctx context.Context) bool {
 func (req *WarpScanRequest) configFor(node WarpNodeResult) WireGuardConfig {
 	return WireGuardConfig{PrivateKey: req.PrivateKey, PeerPublicKey: req.PeerPublicKey,
 		Endpoint: net.JoinHostPort(node.IP, strconv.Itoa(node.Port)), AddressV4: req.AddressV4,
-		Reserved: req.Reserved, MTU: 1280}
+		Reserved: req.Reserved, MTU: 1280, AwgEnabled: req.AwgEnabled, AwgQuic: req.AwgQuic}
 }
 
 func (req *WarpScanRequest) probeEndpointColo(ctx context.Context, node WarpNodeResult) (string, string) {
@@ -829,12 +819,10 @@ func beginWarpScan(id int64, total int, phase string) (context.Context, func()) 
 	}
 }
 
-// RunWarpScan scans Cloudflare WARP IP ranges (supporting all 14 verified active IPv4
-// /24 subnets including all 8 8.x.x.x blocks, plus IPv6 2606:4700:d0/d1::). For each
-// unique IP, it stops immediately once ONE reachable port responds, guaranteeing at
-// most ONE reachable port per unique IP. When VerifyGoogle is enabled, each discovered
-// endpoint is concurrently verified against the selected HTTP(S) URL through
-// a live WARP tunnel BEFORE being added to scanFoundList for real-time display.
+// RunWarpScan scans the Cloudflare WARP IPv4 and IPv6 ranges. Each IP yields at
+// most one port: the first that responds. When VerifyGoogle is enabled, an
+// endpoint enters scanFoundList only after the selected HTTP(S) URL answers
+// through a live WARP tunnel to it.
 func RunWarpScan(reqJSON string) string {
 	var req WarpScanRequest
 	if err := json.Unmarshal([]byte(reqJSON), &req); err != nil {
@@ -857,14 +845,9 @@ func RunWarpScan(reqJSON string) string {
 		req.PeerPublicKey = warpDefaultPeerPublicKey
 	}
 	if len(req.CIDRs) == 0 {
-		switch req.Scope {
-		case "only_8x":
-			req.CIDRs = warp8xCIDRs
-		case "classic":
-			req.CIDRs = warpClassicCIDRs
-		case "ipv6":
+		if req.Scope == "ipv6" {
 			req.CIDRs = nil
-		default:
+		} else {
 			req.CIDRs = warpDefaultCIDRs
 		}
 	}
@@ -913,6 +896,8 @@ func RunWarpScan(reqJSON string) string {
 	if err != nil {
 		return `{"error":"invalid peer public key"}`
 	}
+
+	handshakes.awg = AwgOptions{Enabled: req.AwgEnabled, QUIC: req.AwgQuic}.normalized()
 
 	ips := req.addresses()
 
@@ -991,8 +976,8 @@ func RunWarpScan(reqJSON string) string {
 	return GetWarpScanProgressJSON()
 }
 
-// HTTP check disabled: keep the existing fastest 24 plus up to 8 extra 8.x
-// labels. Use fixed workers, not one waiting goroutine per result.
+// HTTP check disabled: label the fastest 32 nodes. Use fixed workers, not one
+// waiting goroutine per result.
 func (req *WarpScanRequest) enrichWarpRegions(ctx context.Context) {
 	scanFoundMu.Lock()
 	nodes := append([]WarpNodeResult(nil), scanFoundList...)
@@ -1005,16 +990,7 @@ func (req *WarpScanRequest) enrichWarpRegions(ctx context.Context) {
 		indices[i] = i
 	}
 	sort.Slice(indices, func(i, j int) bool { return warpNodeLess(nodes[indices[i]], nodes[indices[j]]) })
-	limit := min(24, len(indices))
-	targets := indices[:limit]
-	for _, idx := range indices[limit:] {
-		if len(targets) >= limit+8 {
-			break
-		}
-		if strings.HasPrefix(nodes[idx].IP, "8.") {
-			targets = append(targets, idx)
-		}
-	}
+	targets := indices[:min(32, len(indices))]
 	// Even a sole very fast endpoint should be ready for the device handshake.
 	ready := time.Now().Add(25 * time.Millisecond)
 	var next atomic.Int64

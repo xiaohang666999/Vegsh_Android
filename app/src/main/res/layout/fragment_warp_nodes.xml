@@ -55,28 +55,21 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:checked="true"
-                    android:text="全部 IPv4 (含8.x)" />
-
-                <com.google.android.material.chip.Chip
-                    android:id="@+id/chipScope8x"
-                    style="@style/Widget.Material3.Chip.Filter"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:text="仅 8.x" />
+                    android:text="IPv4" />
 
                 <com.google.android.material.chip.Chip
                     android:id="@+id/chipScopeIpv6"
                     style="@style/Widget.Material3.Chip.Filter"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="IPv6 WARP" />
+                    android:text="IPv6" />
 
                 <com.google.android.material.chip.Chip
                     android:id="@+id/chipScopeDual"
                     style="@style/Widget.Material3.Chip.Filter"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="双栈 v4+v6" />
+                    android:text="双栈" />
             </com.google.android.material.chip.ChipGroup>
 
             <com.google.android.material.chip.ChipGroup

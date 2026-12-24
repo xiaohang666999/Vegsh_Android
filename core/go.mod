@@ -6,6 +6,7 @@ require (
 	github.com/Diniboy1123/connect-ip-go v0.0.0-20260613064811-66cba32d7d33
 	github.com/ooni/minivpn v0.0.7
 	github.com/quic-go/quic-go v0.60.0
+	github.com/refraction-networking/utls v1.8.2
 	github.com/yosida95/uritemplate/v3 v3.0.2
 	golang.org/x/crypto v0.53.0
 	golang.org/x/net v0.56.0
@@ -14,14 +15,13 @@ require (
 )
 
 require (
-	github.com/andybalholm/brotli v1.0.4 // indirect
+	github.com/andybalholm/brotli v1.0.6 // indirect
 	github.com/apex/log v1.9.0 // indirect
 	github.com/dunglas/httpsfv v1.0.2 // indirect
 	github.com/google/btree v1.1.2 // indirect
-	github.com/klauspost/compress v1.15.15 // indirect
+	github.com/klauspost/compress v1.17.4 // indirect
 	github.com/pkg/errors v0.9.1 // indirect
 	github.com/quic-go/qpack v0.6.0 // indirect
-	github.com/refraction-networking/utls v1.3.1 // indirect
 	golang.org/x/sys v0.46.0 // indirect
 	golang.org/x/text v0.38.0 // indirect
 	golang.org/x/time v0.7.0 // indirect

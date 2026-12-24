@@ -4,7 +4,6 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
-	"math/big"
 	"strconv"
 	"strings"
 	"time"
@@ -31,10 +30,13 @@ type AwgOptions struct {
 	Jmin    int
 	Jmax    int
 	I1      string
+	// QUIC opens every handshake with a genuine HTTP/3 Initial instead of the
+	// I1 template and the random junk.
+	QUIC bool
 }
 
 func (o AwgOptions) normalized() AwgOptions {
-	if !o.Enabled {
+	if !o.Enabled || o.QUIC {
 		return o
 	}
 	if o.Jc <= 0 {
@@ -66,8 +68,8 @@ func (o AwgOptions) normalized() AwgOptions {
 //     of outgoing WireGuard packets and clear them on incoming packets.
 //  2. When AmneziaWG (AWG) is enabled, emit CPS signature camouflage packet (I1)
 //     and Jc random-length junk UDP packets on the exact same 5-tuple before
-//     every WireGuard Handshake Initiation (Type 0x01, 148 bytes), defeating
-//     WireGuard DPI fingerprinting while staying 100% compatible with Cloudflare WARP.
+//     every WireGuard Handshake Initiation (Type 0x01, 148 bytes), which hides
+//     the WireGuard fingerprint from DPI. Cloudflare WARP ignores these packets.
 type ReservedBind struct {
 	inner    conn.Bind
 	reserved [3]byte
@@ -143,16 +145,31 @@ func (b *ReservedBind) Send(bufs [][]byte, ep conn.Endpoint) error {
 }
 
 func (b *ReservedBind) sendAwgDecoyBurst(ep conn.Endpoint) {
-	var decoys [][]byte
+	// Send each decoy packet cleanly; ignore transient errors so real handshake proceeds
+	for _, pkt := range b.awg.decoys() {
+		_ = b.inner.Send([][]byte{pkt}, ep)
+	}
+}
+
+// decoys returns the datagrams that precede one handshake initiation. The
+// options must be normalized.
+func (o AwgOptions) decoys() [][]byte {
+	if !o.Enabled {
+		return nil
+	}
+	if o.QUIC {
+		return buildQUICPreface()
+	}
+	decoys := make([][]byte, 0, o.Jc+1)
 
 	// 1. CPS protocol signature disguise packet (I1)
-	if cps := buildAwgCpsPacket(b.awg.I1); len(cps) > 0 {
+	if cps := buildAwgCpsPacket(o.I1); len(cps) > 0 {
 		decoys = append(decoys, cps)
 	}
 
 	// 2. Jc random-length junk UDP packets in [Jmin, Jmax]
-	for i := 0; i < b.awg.Jc; i++ {
-		sz := awgRandIntRange(b.awg.Jmin, b.awg.Jmax)
+	for i := 0; i < o.Jc; i++ {
+		sz := awgRandIntRange(o.Jmin, o.Jmax)
 		// Avoid exact WireGuard control packet lengths (148, 92, 64)
 		if sz == 148 || sz == 92 || sz == 64 {
 			sz++
@@ -166,14 +183,7 @@ func (b *ReservedBind) sendAwgDecoyBurst(ep conn.Endpoint) {
 		}
 		decoys = append(decoys, junk)
 	}
-
-	if len(decoys) == 0 {
-		return
-	}
-	// Send each decoy packet cleanly; ignore transient errors so real handshake proceeds
-	for _, pkt := range decoys {
-		_ = b.inner.Send([][]byte{pkt}, ep)
-	}
+	return decoys
 }
 
 // buildAwgCpsPacket evaluates an AmneziaWG Custom Protocol Signature (CPS)
@@ -261,18 +271,6 @@ func buildAwgCpsPacket(spec string) []byte {
 		out[0] = 0xc0 | out[0]
 	}
 	return out
-}
-
-func awgRandIntRange(minVal, maxVal int) int {
-	if maxVal <= minVal {
-		return minVal
-	}
-	span := int64(maxVal - minVal + 1)
-	n, err := rand.Int(rand.Reader, big.NewInt(span))
-	if err != nil {
-		return minVal
-	}
-	return minVal + int(n.Int64())
 }
 
 func (b *ReservedBind) ParseEndpoint(s string) (conn.Endpoint, error) {
