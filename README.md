@@ -1,6 +1,6 @@
 # Vegsh
 
-**Vegsh** 是一款基于 Android 平台的自包含多协议 VPN 客户端（当前版本 `v1.2.8`，包名 `com.vegsh.vpn`），内置纯 Go 实现的 **WireGuard (`wireguard-go`) + AmneziaWG (AWG) + MASQUE (RFC 9484 CONNECT-IP over HTTP/3 & HTTP/2) + OpenVPN (`minivpn`) + SSTP + `gVisor netstack`** 链式代理内核，无需依赖外部 VPN 客户端即可直接完成 **Cloudflare WARP 节点优选、多协议 WARP 直连、VPNGate 链式/直连** 以及 **Proton VPN 游客免邮箱注册 + 链式代理（WARP → Proton VPN）**。
+**Vegsh** 是一款基于 Android 平台的自包含多协议 VPN 客户端（当前版本 `v1.2.9`，包名 `com.vegsh.vpn`），内置纯 Go 实现的 **WireGuard (`wireguard-go`) + AmneziaWG (AWG) + MASQUE (RFC 9484 CONNECT-IP over HTTP/3 & HTTP/2) + OpenVPN (`minivpn`) + SSTP + `gVisor netstack`** 链式代理内核，无需依赖外部 VPN 客户端即可直接完成 **Cloudflare WARP 节点优选、多协议 WARP 直连、VPNGate 链式/直连** 以及 **Proton VPN 游客免邮箱注册 + 链式代理（WARP → Proton VPN）**。
 
 - **项目主页**：https://github.com/xiaohang666999/Vegsh_Android
 - **历史版本**：https://github.com/xiaohang666999/Vegsh_Android/releases
