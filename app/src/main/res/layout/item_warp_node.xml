@@ -56,20 +56,6 @@
                     android:visibility="gone" />
 
                 <TextView
-                    android:id="@+id/tvRegionBadge"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_marginStart="6dp"
-                    android:background="@color/badge_rose_bg"
-                    android:paddingHorizontal="7dp"
-                    android:paddingVertical="2dp"
-                    android:text="新加坡 · SIN"
-                    android:textColor="@color/accent_jp"
-                    android:textSize="10sp"
-                    android:textStyle="bold"
-                    android:visibility="gone" />
-
-                <TextView
                     android:id="@+id/tvLowestBadge"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"

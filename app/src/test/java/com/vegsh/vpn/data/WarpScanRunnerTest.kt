@@ -169,10 +169,10 @@ class WarpScanRunnerTest {
         val first = WarpScanProgress(scanning = true, scanned = 3, total = 6, found = 2,
             nodes = listOf(b, d), revision = 2)
         val snapshot = updates.accept(first)!!
-        val labeled = b.copy(colo = "SIN", region = "新加坡")
-        val delta = first.copy(scanned = 5, found = 4, nodes = listOf(c, a, labeled), revision = 5)
+        val checked = b.copy(googleRttMs = 88L)
+        val delta = first.copy(scanned = 5, found = 4, nodes = listOf(c, a, checked), revision = 5)
         val merged = updates.accept(delta)!!
-        assertEquals(listOf(c, a, labeled, d), merged.nodes)
+        assertEquals(listOf(c, a, checked, d), merged.nodes)
         assertEquals(listOf(b, d), snapshot.nodes)
         assertEquals(5L, updates.revision)
         assertNull(updates.accept(delta.copy(nodes = emptyList())))
@@ -190,9 +190,9 @@ class WarpScanRunnerTest {
         val first = WarpScanProgress(scanning = true, found = 2, revision = 2, nodes = listOf(a, c))
         updates.accept(first)
         assertEquals(listOf(a, b, c), updates.accept(first.copy(found = 3, revision = 3, nodes = listOf(b)))!!.nodes)
-        val labeled = b.copy(colo = "SIN")
-        val enriched = updates.accept(first.copy(found = 3, revision = 4, nodes = listOf(labeled)))!!
-        assertEquals(listOf(a, labeled, c), enriched.nodes)
+        val checked = b.copy(googleRttMs = 77L)
+        val enriched = updates.accept(first.copy(found = 3, revision = 4, nodes = listOf(checked)))!!
+        assertEquals(listOf(a, checked, c), enriched.nodes)
     }
 
     @Test fun freshResultIsNotInferredFromHandshakeCountsOrGaps() {

@@ -22,6 +22,8 @@ import com.vegsh.vpn.data.VpnGateTestProgress
 import com.vegsh.vpn.data.VpnGateTestRequest
 import com.vegsh.vpn.data.WarpScanProgress
 import com.vegsh.vpn.data.WarpScanRequest
+import com.vegsh.vpn.data.WarpVerifyRequest
+import com.vegsh.vpn.data.WarpVerifyResponse
 import com.vegsh.vpn.data.WarpWebProxyRequest
 import com.vegsh.vpn.data.WarpWebProxyResponse
 import com.vegsh.vpn.data.WireGuardNativeConfig
@@ -46,6 +48,9 @@ object NativeVpnCore {
     external fun scanWarpEndpoints(requestJson: String): String
     private external fun getScanProgress(since: Long): String
     external fun cancelWarpScan(scanId: Long)
+    private external fun verifyWarpNode(requestJson: String): String
+    external fun cancelWarpVerify(id: Long)
+    external fun cancelWarpProbe()
     external fun startWireGuard(tunFd: Int, wgConfigJson: String): String
     external fun prepareChainWarpVpnGate(wgConfigJson: String, ovpnConfig: String): String
     external fun prepareDirectVpnGate(ovpnConfig: String, sstpHost: String): String
@@ -102,6 +107,32 @@ object NativeVpnCore {
             gson.fromJson(raw, WarpScanProgress::class.java) ?: WarpScanProgress()
         } catch (_: Throwable) {
             WarpScanProgress()
+        }
+    }
+
+    /**
+     * Blocks until the core has tested one node, so callers must be on a worker
+     * thread. [WarpRepository] cancels a waiting probe with [cancelWarpVerifySafely].
+     */
+    fun verifyWarpNodeParsed(req: WarpVerifyRequest): WarpVerifyResponse {
+        if (!loaded) {
+            return WarpVerifyResponse(rttMs = -1L, error = "内置 VPN 内核未加载")
+        }
+        return try {
+            val raw = verifyWarpNode(gson.toJson(req))
+            gson.fromJson(raw, WarpVerifyResponse::class.java)
+                ?: WarpVerifyResponse(rttMs = -1L, error = "内核返回空响应")
+        } catch (t: Throwable) {
+            WarpVerifyResponse(rttMs = -1L, error = t.message ?: "连通性测试异常")
+        }
+    }
+
+    /** Releases a probe that is already blocked inside the core. */
+    fun cancelWarpVerifySafely(id: Long = 0L) {
+        if (!loaded) return
+        runCatching {
+            cancelWarpVerify(id)
+            cancelWarpProbe()
         }
     }
 

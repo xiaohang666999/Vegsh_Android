@@ -11,6 +11,7 @@ import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.view.Window
+import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
@@ -157,6 +158,9 @@ class ProtonVerifyDialogFragment : DialogFragment() {
                     progressBar?.visibility = View.INVISIBLE
                 }
             }
+
+            // Claiming the message keeps the page console out of the system log.
+            override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean = true
         }
 
         wv.webViewClient = object : WebViewClient() {

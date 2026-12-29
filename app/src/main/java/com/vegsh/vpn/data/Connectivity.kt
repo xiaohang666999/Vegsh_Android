@@ -4,6 +4,10 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 const val DEFAULT_CONNECTIVITY_URL = "http://cp.cloudflare.com/generate_204"
 
+// Budget for one node of the connectivity pass that follows a node refresh,
+// the same value the core falls back to when a request omits it.
+const val WARP_VERIFY_TIMEOUT_MS = 3800
+
 // Do not let the URL parser silently repair a missing host, malformed escape,
 // embedded credentials or line breaks. JNI receives a canonical ASCII URL.
 private val badEscape = Regex("%(?![0-9a-fA-F]{2})")

@@ -11,11 +11,30 @@ android {
         applicationId = "com.vegsh.vpn"
         minSdk = 24
         targetSdk = 34
-        versionCode = 29
-        versionName = "1.2.8"
+        versionCode = 30
+        versionName = "1.2.9"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+        }
+
+        // The coexistence flavor replaces this with its own label.
+        manifestPlaceholders["appLabel"] = "@string/app_name"
+    }
+
+    // The coexistence flavor keeps a distinct applicationId so this build can be
+    // installed beside the released app. The namespace stays com.vegsh.vpn:
+    // libvegshcore.so binds its JNI symbols to com.vegsh.vpn.core.NativeVpnCore.
+    flavorDimensions += "distribution"
+    productFlavors {
+        create("standard") {
+            dimension = "distribution"
+        }
+        create("coexist") {
+            dimension = "distribution"
+            applicationId = "com.vegsh.vpn.test"
+            versionNameSuffix = "-test"
+            manifestPlaceholders["appLabel"] = "@string/app_name_coexist"
         }
     }
 

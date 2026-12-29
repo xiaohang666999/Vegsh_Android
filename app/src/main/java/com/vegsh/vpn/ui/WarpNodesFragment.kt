@@ -20,6 +20,7 @@ import com.vegsh.vpn.data.WarpEndpoint
 import com.vegsh.vpn.data.WarpRepository
 import com.vegsh.vpn.data.WarpScanCoordinator
 import com.vegsh.vpn.data.WarpScanUiState
+import com.vegsh.vpn.data.WarpVerifyStatus
 import com.vegsh.vpn.data.accepts
 import com.vegsh.vpn.data.allowsWarpRefresh
 import com.vegsh.vpn.databinding.FragmentWarpNodesBinding
@@ -166,10 +167,12 @@ class WarpNodesFragment : Fragment() {
         connection: ConnectionState = VpnRuntimeState.snapshot.value.state
     ) {
         if (_binding == null) return
-        setScanningUi(uiState.isScanning, connection.allowsWarpRefresh(automatic = false))
-        if (uiState.isScanning) {
-            binding.progressScan.max = uiState.total.coerceAtLeast(1)
-            binding.progressScan.progress = uiState.scanned.coerceIn(0, uiState.total.coerceAtLeast(1))
+        setScanningUi(uiState.isScanning, uiState.verifying, connection.allowsWarpRefresh(automatic = false))
+        if (uiState.isScanning || uiState.verifying) {
+            val done = if (uiState.isScanning) uiState.scanned else uiState.verified
+            val count = (if (uiState.isScanning) uiState.total else uiState.verifyTotal).coerceAtLeast(1)
+            binding.progressScan.max = count
+            binding.progressScan.progress = done.coerceIn(0, count)
         }
         binding.tvScanSummary.visibility = if (uiState.summaryText.isBlank()) View.GONE else View.VISIBLE
         binding.tvScanSummary.text = uiState.summaryText
@@ -177,7 +180,13 @@ class WarpNodesFragment : Fragment() {
         val nodes = uiState.nodes
         val auto = store.isAutoLowestWarp()
         binding.swAutoLowest.isChecked = auto
-        adapter.submitList(nodes, auto, if (auto) null else store.getManualWarpNode())
+        adapter.submitList(
+            nodes,
+            auto,
+            if (auto) null else store.getManualWarpNode(),
+            uiState.verifying,
+            nodes.map(uiState::statusOf)
+        )
 
         if (!hasRestoredScroll && nodes.isNotEmpty()) {
             hasRestoredScroll = true
@@ -189,19 +198,22 @@ class WarpNodesFragment : Fragment() {
         }
     }
 
-    private fun setScanningUi(scanning: Boolean, canStart: Boolean) {
+    private fun setScanningUi(scanning: Boolean, verifying: Boolean, canStart: Boolean) {
         if (_binding == null) return
-        binding.btnQuickScan.isEnabled = !scanning && canStart
-        binding.btnFullScan.isEnabled = !scanning && canStart
+        // The list is already complete during the pass, so a new refresh stays
+        // available and the stop button ends the pass instead.
         val canFilter = !scanning && canStart
+        binding.btnQuickScan.isEnabled = canFilter
+        binding.btnFullScan.isEnabled = canFilter
         binding.chipScopeAll.isEnabled = canFilter
         binding.chipScopeIpv6.isEnabled = canFilter
         binding.chipScopeDual.isEnabled = canFilter
         binding.chipMasqueAuto.isEnabled = canFilter
         binding.chipMasqueH3.isEnabled = canFilter
         binding.chipMasqueH2.isEnabled = canFilter
-        binding.btnStopScan.visibility = if (scanning) View.VISIBLE else View.GONE
-        binding.progressScan.visibility = if (scanning) View.VISIBLE else View.GONE
+        val busy = scanning || verifying
+        binding.btnStopScan.visibility = if (busy) View.VISIBLE else View.GONE
+        binding.progressScan.visibility = if (busy) View.VISIBLE else View.GONE
     }
 
     private fun persistScrollPosition() {
@@ -233,16 +245,28 @@ class WarpNodesFragment : Fragment() {
         private var autoLowest: Boolean = true
         private var manualSelected: WarpEndpoint? = null
         private var lowestKey: String? = null
+        private var verifying: Boolean = false
+        private var statuses: List<WarpVerifyStatus> = emptyList()
 
         fun currentItems(): List<WarpEndpoint> = items.toList()
 
-        fun submitList(list: List<WarpEndpoint>, auto: Boolean, manual: WarpEndpoint?) {
+        fun submitList(
+            list: List<WarpEndpoint>,
+            auto: Boolean,
+            manual: WarpEndpoint?,
+            connectivityPass: Boolean,
+            verifyStatuses: List<WarpVerifyStatus>
+        ) {
             // The coordinator supplies unique, immutable snapshots. Progress
             // without node changes reuses the exact same list instance.
-            if (list == items && autoLowest == auto && manualSelected == manual) return
+            if (list == items && autoLowest == auto && manualSelected == manual &&
+                verifying == connectivityPass && statuses == verifyStatuses
+            ) return
             items = list
             autoLowest = auto
             manualSelected = manual
+            verifying = connectivityPass
+            statuses = verifyStatuses
             lowestKey = items.minByOrNull { it.rttMs }?.nodeKey
             notifyDataSetChanged()
         }
@@ -269,14 +293,6 @@ class WarpNodesFragment : Fragment() {
             holder.binding.tvIpv6Badge.visibility =
                 if (item.isIPv6 && !item.isMasque) View.VISIBLE else View.GONE
 
-            val regionText = item.regionDisplay
-            if (!item.isMasque && regionText.isNotBlank()) {
-                holder.binding.tvRegionBadge.visibility = View.VISIBLE
-                holder.binding.tvRegionBadge.text = regionText
-            } else {
-                holder.binding.tvRegionBadge.visibility = View.GONE
-            }
-
             val rttColor = when {
                 item.rttMs <= 80 -> R.color.accent_primary
                 item.rttMs <= 180 -> R.color.accent_amber
@@ -298,9 +314,15 @@ class WarpNodesFragment : Fragment() {
                 if (item.isMasque) {
                     add(item.transport)
                     add(if (item.isIPv6) "IPv6" else "IPv4")
-                    if (regionText.isNotBlank()) add(regionText)
                 }
-                if (item.googleRttMs > 0) add("连通性 ${item.googleRttMs} ms")
+                // The pass walks the list from the top, so every node without a
+                // result yet is the one waiting for, or under, its test.
+                when (statuses.getOrNull(position)) {
+                    WarpVerifyStatus.Passed -> add("连通性 ${item.googleRttMs} ms")
+                    WarpVerifyStatus.Failed -> add("连通失败")
+                    WarpVerifyStatus.Pending -> if (verifying) add("测试中")
+                    null -> Unit
+                }
                 when {
                     isSelected && autoLowest -> add("自动首选")
                     isSelected -> add("已选中")

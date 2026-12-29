@@ -34,6 +34,22 @@ func VegshCancelWarpScan(scanID C.longlong) {
 	CancelWarpScan(int64(scanID))
 }
 
+//export VegshVerifyWarpNode
+func VegshVerifyWarpNode(reqCStr *C.char) *C.char {
+	req := C.GoString(reqCStr)
+	return C.CString(VerifyWarpNode(req))
+}
+
+//export VegshCancelWarpVerify
+func VegshCancelWarpVerify(id C.longlong) {
+	CancelWarpVerify(int64(id))
+}
+
+//export VegshCancelWarpProbe
+func VegshCancelWarpProbe() {
+	CancelWarpGoogleProbe()
+}
+
 //export VegshStartWireGuard
 func VegshStartWireGuard(tunFd C.int, cfgCStr *C.char) *C.char {
 	var cfg WireGuardConfig

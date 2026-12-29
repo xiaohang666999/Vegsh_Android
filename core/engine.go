@@ -372,7 +372,7 @@ func (e *VpnEngine) StartWireGuard(tunFd int, cfg WireGuardConfig) error {
 	}
 
 	bind := NewWarpBind(conn.NewDefaultBind(), cfg.Reserved, cfg.awgOptions())
-	logger := device.NewLogger(device.LogLevelError, "(vegsh-wg) ")
+	logger := device.NewLogger(device.LogLevelSilent, "")
 	dev := device.NewDevice(wgTun, bind, logger)
 
 	if err := dev.IpcSet(uapi); err != nil {
@@ -489,7 +489,7 @@ func (e *VpnEngine) PrepareChainWarpVpnGate(wgCfg WireGuardConfig, ovpnRaw strin
 	}
 
 	bind := NewWarpBind(conn.NewDefaultBind(), wgCfg.Reserved, wgCfg.awgOptions())
-	logger := device.NewLogger(device.LogLevelError, "(vegsh-chain-wg) ")
+	logger := device.NewLogger(device.LogLevelSilent, "")
 	dev := device.NewDevice(netTun, bind, logger)
 
 	e.mu.Lock()

@@ -91,12 +91,6 @@ func (r *WarpScanRequest) probeMasqueCandidate(ctx context.Context, d *masqueDia
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	id := publishWarpNode(node)
-	if check != nil && r.ProbeColo && ctx.Err() == nil {
-		colo, region := lookupWarpColo(ctx, session.network, time.Second)
-		if ctx.Err() == nil {
-			updateWarpRegion(id, colo, region)
-		}
-	}
+	publishWarpNode(node)
 	return nil
 }

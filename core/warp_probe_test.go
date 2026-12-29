@@ -8,7 +8,6 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -169,7 +168,7 @@ func serveScanDNS(c net.PacketConn, ip netip.Addr) {
 	}
 }
 
-func localScanNetwork(t *testing.T, google, trace http.Handler) WarpScanRequest {
+func localScanNetwork(t *testing.T, google http.Handler) WarpScanRequest {
 	t.Helper()
 	dnsIP, httpsIP := netip.MustParseAddr("1.1.1.1"), netip.MustParseAddr("192.0.2.12")
 	tun, stack, err := netstack.CreateNetTUN([]netip.Addr{dnsIP, httpsIP}, nil, 1280)
@@ -222,24 +221,20 @@ func localScanNetwork(t *testing.T, google, trace http.Handler) WarpScanRequest 
 		t.Cleanup(srv.Close)
 	}
 	serve(httpsIP, 443, google)
-	serve(dnsIP, 80, trace)
 	return WarpScanRequest{
 		ConnectivityURL: "https://probe.example.com/probe?check=1",
 		PrivateKey:      base64.StdEncoding.EncodeToString(priv[1][:]), PeerPublicKey: base64.StdEncoding.EncodeToString(pub[0][:]),
 		Reserved: reserved, AddressV4: "172.16.0.2", CIDRs: []string{"127.0.0.0/30"}, Ports: []int{bind.socket.Load().LocalAddr().(*net.UDPAddr).Port},
-		Concurrency: 2, VerifyConcurrency: 1, TimeoutMs: 500, VerifyTimeoutMs: 3800, VerifyGoogle: true, ProbeColo: true, FastPorts: true,
+		Concurrency: 2, VerifyConcurrency: 1, TimeoutMs: 500, VerifyTimeoutMs: 3800, VerifyGoogle: true, FastPorts: true,
 	}
 }
 
-func TestWarpVerifiedBeforeLabel(t *testing.T) {
-	for _, mode := range []string{"normal", "cancel", "reject", "cancelPending"} {
+func TestWarpPublishesOnlyAfterVerification(t *testing.T) {
+	for _, mode := range []string{"normal", "reject", "cancelPending"} {
 		t.Run(mode, func(t *testing.T) {
 			entered := make(chan struct{})
-			gotTrace := make(chan struct{})
 			allow := make(chan struct{})
-			finish := make(chan struct{})
 			releaseGoogle := sync.OnceFunc(func() { close(allow) })
-			releaseTrace := sync.OnceFunc(func() { close(finish) })
 			req := localScanNetwork(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.TLS == nil || r.Host != "probe.example.com" || r.URL.Path != "/probe" || r.URL.RawQuery != "check=1" || r.TLS.ServerName != "probe.example.com" {
 					t.Error("unexpected connectivity check")
@@ -255,16 +250,7 @@ func TestWarpVerifiedBeforeLabel(t *testing.T) {
 					return
 				}
 				w.WriteHeader(http.StatusNoContent)
-			}), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				close(gotTrace)
-				select {
-				case <-finish:
-				case <-r.Context().Done():
-					return
-				}
-				_, _ = io.WriteString(w, "colo=SIN\n")
 			}))
-			defer releaseTrace()
 			defer releaseGoogle()
 			data, _ := json.Marshal(req)
 			done := make(chan string, 1)
@@ -285,42 +271,13 @@ func TestWarpVerifiedBeforeLabel(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatal("no encrypted HTTPS request")
 			}
-			// A label must not block TLS, and completing TCP alone is not a
-			// valid Google result. Both requests must share the same device.
-			select {
-			case <-gotTrace:
-			case result := <-done:
-				t.Fatalf("missing region check: %s", result)
-			case <-time.After(time.Second):
-				t.Fatal("region lookup is serialized behind HTTPS")
-			}
 			if p := read(GetWarpScanProgressJSON()); !p.Scanning || p.Found != 0 || len(p.Nodes) != 0 {
-				t.Fatalf("published without Google result: %+v", p)
+				t.Fatalf("published without a passed check: %+v", p)
 			}
 			if mode == "cancelPending" {
 				CancelWarpScan(0)
 			} else {
 				releaseGoogle()
-			}
-			var rev int64
-			if mode != "reject" && mode != "cancelPending" {
-				deadline := time.Now().Add(350 * time.Millisecond)
-				for scanFoundCount.Load() == 0 && time.Now().Before(deadline) {
-					time.Sleep(time.Millisecond)
-				}
-				p := read(warpScanProgressSince(0))
-				if !p.Scanning || p.Found != 1 || len(p.Nodes) != 1 || p.Nodes[0].GoogleRttMs < 1 || p.Nodes[0].Region != "" {
-					t.Fatalf("unavailable until region finished: %+v", p)
-				}
-				rev = p.Revision
-				if unchanged := read(warpScanProgressSince(rev)); len(unchanged.Nodes) != 0 || unchanged.Found != 1 {
-					t.Fatal("unchanged node retransmitted")
-				}
-				if mode == "cancel" {
-					CancelWarpScan(0)
-				} else {
-					releaseTrace()
-				}
 			}
 			var p WarpScanProgress
 			select {
@@ -335,20 +292,18 @@ func TestWarpVerifiedBeforeLabel(t *testing.T) {
 			switch mode {
 			case "cancelPending":
 				if p.Found != 0 || len(p.Nodes) != 0 || p.GoogleFailed != 0 {
-					t.Fatalf("canceled during TLS and region request: %+v", p)
+					t.Fatalf("canceled during TLS request: %+v", p)
 				}
 			case "reject":
 				if p.Found != 0 || p.GoogleFailed != 1 || len(p.Nodes) != 0 {
 					t.Fatalf("failed verification accepted: %+v", p)
 				}
 			case "normal":
-				update := read(warpScanProgressSince(rev))
-				if len(p.Nodes) != 1 || len(update.Nodes) != 1 || p.Nodes[0].Colo != "SIN" || update.Nodes[0].Region != "新加坡" || update.Revision <= rev {
-					t.Fatalf("label lost: %+v / %+v", p, update)
+				if p.Found != 1 || len(p.Nodes) != 1 || p.Nodes[0].GoogleRttMs < 1 {
+					t.Fatalf("verified node missing: %+v", p)
 				}
-			case "cancel":
-				if p.Found != 1 || p.Nodes[0].Colo != "" {
-					t.Fatalf("handoff race: %+v", p)
+				if unchanged := read(warpScanProgressSince(p.Revision)); len(unchanged.Nodes) != 0 || unchanged.Found != 1 {
+					t.Fatal("unchanged node retransmitted")
 				}
 			}
 		})
@@ -496,18 +451,5 @@ func TestWarpFirstReplyDoesNotRequireSecondRoundTrip(t *testing.T) {
 	<-done
 	if err != nil || p.Found != 1 || len(p.Nodes) != 1 || packets.Load() != 1 || time.Since(start) > time.Second {
 		t.Fatalf("one valid response should suffice: packets=%d progress=%+v err=%v", packets.Load(), p, err)
-	}
-}
-
-func TestWarpLabelOnlyUsesBoundedProbe(t *testing.T) {
-	req := localScanNetwork(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { t.Error("Google disabled but still queried") }), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, "colo=SIN\n") }))
-	req.VerifyGoogle = false
-	data, _ := json.Marshal(req)
-	var progress WarpScanProgress
-	if err := json.Unmarshal([]byte(RunWarpScan(string(data))), &progress); err != nil {
-		t.Fatal(err)
-	}
-	if progress.Found != 1 || len(progress.Nodes) != 1 || progress.Nodes[0].Colo != "SIN" || progress.Nodes[0].GoogleRttMs != 0 {
-		t.Fatalf("unexpected label-only result: %+v", progress)
 	}
 }

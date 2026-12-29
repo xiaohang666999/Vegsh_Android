@@ -27,8 +27,6 @@ data class WarpEndpoint(
     val port: Int = 2408,
     val rttMs: Long = 9999L,
     val googleRttMs: Long = 0L,
-    val colo: String = "",
-    val region: String = "",
     val transport: String = ""
 ) {
     val isMasque: Boolean get() = transport == MASQUE_H3 || transport == MASQUE_H2
@@ -36,13 +34,6 @@ data class WarpEndpoint(
     val displayName: String get() = if (isMasque) "$address · $transport" else address
     val isIPv6: Boolean get() = ip.contains(":")
     val address: String get() = if (isIPv6) "[$ip]:$port" else "$ip:$port"
-    val regionDisplay: String
-        get() = when {
-            region.isNotBlank() && colo.isNotBlank() && region != colo -> "$region · $colo"
-            region.isNotBlank() -> region
-            colo.isNotBlank() -> colo
-            else -> ""
-        }
 }
 
 data class WarpScanRequest(
@@ -54,7 +45,6 @@ data class WarpScanRequest(
     val scope: String = "all",
     val ports: List<Int> = emptyList(),
     val fastPorts: Boolean = true,
-    val probeColo: Boolean = true,
     val verifyGoogle: Boolean = true,
     val verifyConcurrency: Int = 12,
     val verifyTimeoutMs: Int = 3800,
@@ -81,6 +71,29 @@ data class WarpScanProgress(
     val error: String = "",
     override val authRejected: Boolean = false
 ) : MasqueResult
+
+/** One node of the connectivity pass that follows a WARP node refresh. */
+data class WarpVerifyRequest(
+    val verifyId: Long,
+    val privateKey: String,
+    val peerPublicKey: String,
+    val addressV4: String = "172.16.0.2",
+    val reserved: List<Int> = emptyList(),
+    val awgEnabled: Boolean = false,
+    val awgQuic: Boolean = false,
+    val fastPorts: Boolean = true,
+    val timeoutMs: Int = WARP_VERIFY_TIMEOUT_MS,
+    val connectivityUrl: String = DEFAULT_CONNECTIVITY_URL,
+    val node: WarpEndpoint
+)
+
+/** Result of testing one node, with the latency of the HTTP check in [rttMs]. */
+data class WarpVerifyResponse(
+    val ok: Boolean = false,
+    val rttMs: Long = -1L,
+    val canceled: Boolean = false,
+    val error: String = ""
+)
 
 data class WireGuardNativeConfig(
     val privateKey: String,

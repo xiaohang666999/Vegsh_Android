@@ -23,7 +23,7 @@ import (
 // A silent loopback peer keeps a real scan blocked at the moment the user
 // chooses a node. No WARP account, outside network, or device is required.
 func TestWarpScanStopsBeforeConnection(t *testing.T) {
-	for _, stage := range []string{"handshake", "verification", "region"} {
+	for _, stage := range []string{"handshake", "verification"} {
 		t.Run(stage, func(t *testing.T) {
 			peer, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 			if err != nil {
@@ -37,7 +37,7 @@ func TestWarpScanStopsBeforeConnection(t *testing.T) {
 				PeerPublicKey: warpDefaultPeerPublicKey,
 				CIDRs:         []string{"127.0.0.0/30"}, Ports: []int{peer.LocalAddr().(*net.UDPAddr).Port},
 				Concurrency: 2, TimeoutMs: 1200, VerifyGoogle: stage == "verification",
-				VerifyConcurrency: 1, VerifyTimeoutMs: 3800, ProbeColo: stage == "region",
+				VerifyConcurrency: 1, VerifyTimeoutMs: 3800,
 			}
 			data, _ := json.Marshal(req)
 			done := make(chan string, 1)

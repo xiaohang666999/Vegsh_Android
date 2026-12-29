@@ -7,6 +7,9 @@ extern char* VegshGenerateKeyPair(void);
 extern char* VegshScanWarpEndpoints(char* req);
 extern char* VegshGetScanProgress(long long since);
 extern void VegshCancelWarpScan(long long scanID);
+extern char* VegshVerifyWarpNode(char* req);
+extern void VegshCancelWarpVerify(long long id);
+extern void VegshCancelWarpProbe(void);
 extern char* VegshStartWireGuard(int tunFd, char* cfg);
 extern char* VegshPrepareChainWarpVpnGate(char* wgCfg, char* ovpn);
 extern char* VegshPrepareDirectVpnGate(char* ovpn, char* sstpHost);
@@ -72,6 +75,29 @@ Java_com_vegsh_vpn_core_NativeVpnCore_cancelWarpScan(JNIEnv* env, jobject thiz, 
     (void)env;
     (void)thiz;
     VegshCancelWarpScan((long long)scanID);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_vegsh_vpn_core_NativeVpnCore_verifyWarpNode(JNIEnv* env, jobject thiz, jstring reqJson) {
+    (void)thiz;
+    const char* req = (*env)->GetStringUTFChars(env, reqJson, NULL);
+    char* res = VegshVerifyWarpNode((char*)req);
+    (*env)->ReleaseStringUTFChars(env, reqJson, req);
+    return cstr_to_jstring_and_free(env, res);
+}
+
+JNIEXPORT void JNICALL
+Java_com_vegsh_vpn_core_NativeVpnCore_cancelWarpVerify(JNIEnv* env, jobject thiz, jlong id) {
+    (void)env;
+    (void)thiz;
+    VegshCancelWarpVerify((long long)id);
+}
+
+JNIEXPORT void JNICALL
+Java_com_vegsh_vpn_core_NativeVpnCore_cancelWarpProbe(JNIEnv* env, jobject thiz) {
+    (void)env;
+    (void)thiz;
+    VegshCancelWarpProbe();
 }
 
 JNIEXPORT jstring JNICALL

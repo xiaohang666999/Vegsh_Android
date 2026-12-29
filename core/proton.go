@@ -1117,7 +1117,7 @@ func probeProtonThroughWarp(
 	}
 
 	bind := newNetstackUDPBind(warpNet, targetAP)
-	dev := device.NewDevice(innerTun, bind, device.NewLogger(device.LogLevelError, "(vegsh-proton-probe) "))
+	dev := device.NewDevice(innerTun, bind, device.NewLogger(device.LogLevelSilent, ""))
 	defer dev.Close()
 
 	if err := dev.IpcSet(uapi); err != nil {
@@ -1460,7 +1460,7 @@ func (e *VpnEngine) AttachTunToProton(tunFd int, reqJSON string) error {
 	}
 
 	bind := newNetstackUDPBind(warpNet, targetAP)
-	protonDev := device.NewDevice(protonTun, bind, device.NewLogger(device.LogLevelError, "(vegsh-proton-hop2) "))
+	protonDev := device.NewDevice(protonTun, bind, device.NewLogger(device.LogLevelSilent, ""))
 	if err := protonDev.IpcSet(uapi); err != nil {
 		go protonDev.Close()
 		return fmt.Errorf("proton wg ipc set: %w", err)

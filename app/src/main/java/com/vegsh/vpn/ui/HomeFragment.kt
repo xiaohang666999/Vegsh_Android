@@ -510,7 +510,6 @@ class HomeFragment : Fragment() {
             scan.isScanning && scan.firstAvailable == null -> "刷新中…"
             best != null -> buildString {
                 append(best.displayName)
-                if (best.regionDisplay.isNotBlank()) append(" · ${best.regionDisplay}")
                 append(" · ${best.rttMs} ms")
                 if (autoLowest) append(" · 自动最低延迟")
             }

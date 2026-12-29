@@ -12,6 +12,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -38,6 +39,10 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
 private val nativeScans = WarpScanRunner()
+
+// One counter for the whole process: the core keeps a single stopped-through id,
+// so probes from every WarpRepository instance must stay ordered.
+private val warpVerifyIds = AtomicLong()
 
 // A first scan can be stopped while it is still preparing its account. Don't
 // hold the account lock or keep an HTTP call alive until the network timeout.
@@ -342,7 +347,6 @@ class WarpRepository(private val store: PrefsStore) {
         fullScan: Boolean,
         scope: String = store.getWarpScanScope(),
         persistResult: Boolean = true,
-        verifyGoogle: Boolean = store.isConnectivityCheckEnabled(),
         protocol: WarpTransportProtocol = store.getWarpProtocol(),
         onProgress: (WarpScanProgress) -> Unit
     ): Result<List<WarpEndpoint>> = withContext(Dispatchers.IO) {
@@ -361,7 +365,9 @@ class WarpRepository(private val store: PrefsStore) {
                         masqueConfig = account.configFor(targets).disguisedFor(protocol),
                         scope = scope,
                         fastPorts = !fullScan,
-                        verifyGoogle = verifyGoogle,
+                        // Connectivity is tested node by node after the refresh,
+                        // so every endpoint the handshake answers reaches the list.
+                        verifyGoogle = false,
                         connectivityUrl = url
                     )
                     runScan(req, onProgress)
@@ -385,11 +391,8 @@ class WarpRepository(private val store: PrefsStore) {
                     reserved = account.reserved,
                     scope = scope,
                     fastPorts = !fullScan,
-                    probeColo = true,
-                    verifyGoogle = verifyGoogle,
+                    verifyGoogle = false,
                     connectivityUrl = url,
-                    verifyConcurrency = if (fullScan) 14 else 12,
-                    verifyTimeoutMs = 3800,
                     concurrency = if (fullScan) 40 else 32,
                     timeoutMs = if (fullScan) 1050 else 1200,
                     maxIps = maxIps,
@@ -406,7 +409,7 @@ class WarpRepository(private val store: PrefsStore) {
                 withContext(Dispatchers.Main.immediate) {
                     if (!WarpScanCoordinator.state.value.isScanning && protocol == store.getWarpProtocol()) {
                         store.saveWarpNodes(nodes, protocol)
-                        WarpScanCoordinator.syncExternalNodes(nodes, protocol)
+                        WarpScanCoordinator.syncExternalNodes(store, nodes, protocol)
                     }
                 }
             }
@@ -418,6 +421,73 @@ class WarpRepository(private val store: PrefsStore) {
             Result.failure(t)
         }
     }
+
+    /**
+     * Tests the connectivity of one refreshed node over a tunnel built only for
+     * it. Blocks for at most [WARP_VERIFY_TIMEOUT_MS]; a stopped pass cancels the
+     * waiting probe through [NativeVpnCore.cancelWarpVerifySafely].
+     */
+    internal suspend fun verifyNode(node: WarpEndpoint, fullScan: Boolean): WarpNodeProbe =
+        if (node.isMasque) verifyMasqueNode(node) else verifyWarpHop(node, !fullScan)
+
+    private suspend fun verifyWarpHop(node: WarpEndpoint, fastPorts: Boolean): WarpNodeProbe {
+        val active = VpnRuntimeState.snapshot.value
+        // A live tunnel owns its device keys, so probes need a separate account.
+        val account = if (active.hasActiveWarp) {
+            getOrRegisterHelperAccount().getOrNull()
+        } else {
+            registerAccount().getOrNull()
+        } ?: return WarpNodeProbe.Failed
+        val protocol = store.getWarpProtocol()
+        return withContext(Dispatchers.IO) {
+            val response = NativeVpnCore.verifyWarpNodeParsed(
+                WarpVerifyRequest(
+                    verifyId = warpVerifyIds.incrementAndGet(),
+                    privateKey = account.privateKey,
+                    peerPublicKey = account.peerPublicKey,
+                    addressV4 = account.addressV4.ifBlank { "172.16.0.2" },
+                    reserved = account.reserved,
+                    awgEnabled = protocol.usesAwg,
+                    awgQuic = protocol == WarpTransportProtocol.AWG_QUIC,
+                    fastPorts = fastPorts,
+                    timeoutMs = WARP_VERIFY_TIMEOUT_MS,
+                    connectivityUrl = store.getConnectivityUrl(),
+                    node = node
+                )
+            )
+            when {
+                response.canceled -> WarpNodeProbe.Canceled
+                response.ok && response.rttMs > 0L -> WarpNodeProbe.Passed(response.rttMs)
+                else -> WarpNodeProbe.Failed
+            }
+        }
+    }
+
+    private suspend fun verifyMasqueNode(node: WarpEndpoint): WarpNodeProbe {
+        val active = VpnRuntimeState.snapshot.value
+        val response = runCatching {
+            withMasqueAccount(helper = active.hasActiveWarp) { account ->
+                NativeVpnCore.probeMasqueGoogle204Parsed(
+                    MasqueProbeRequest(
+                        masqueConfig = account.configFor(listOf(node))
+                            .disguisedFor(store.getWarpProtocol()),
+                        timeoutMs = WARP_VERIFY_TIMEOUT_MS,
+                        connectivityUrl = store.getConnectivityUrl()
+                    )
+                )
+            }
+        }
+        currentCoroutineContext().ensureActive()
+        val probe = response.getOrNull() ?: return WarpNodeProbe.Failed
+        return if (probe.ok && probe.rttMs > 0L) WarpNodeProbe.Passed(probe.rttMs) else WarpNodeProbe.Failed
+    }
+}
+
+/** Outcome of the connectivity test of one refreshed node. */
+internal sealed interface WarpNodeProbe {
+    data class Passed(val rttMs: Long) : WarpNodeProbe
+    object Failed : WarpNodeProbe
+    object Canceled : WarpNodeProbe
 }
 
 data class WarpScanUiState(
@@ -426,10 +496,21 @@ data class WarpScanUiState(
     val total: Int = 1,
     val nodes: List<WarpEndpoint> = emptyList(),
     val summaryText: String = "",
-    val hasFreshNodes: Boolean = false
+    val hasFreshNodes: Boolean = false,
+    val verifying: Boolean = false,
+    val verified: Int = 0,
+    val verifyTotal: Int = 0,
+    val failedNodes: Set<String> = emptySet()
 ) {
     // A stopped or unsuccessful scan may display old cached nodes for manual use.
     val firstAvailable: WarpEndpoint? get() = if (hasFreshNodes) nodes.firstOrNull() else null
+
+    /** Connectivity state of one row of a refreshed list. */
+    fun statusOf(node: WarpEndpoint): WarpVerifyStatus = when {
+        node.googleRttMs > 0L -> WarpVerifyStatus.Passed
+        node.nodeKey in failedNodes -> WarpVerifyStatus.Failed
+        else -> WarpVerifyStatus.Pending
+    }
 }
 
 internal suspend fun StateFlow<WarpScanUiState>.awaitFreshWarpNode(): WarpEndpoint {
@@ -443,7 +524,11 @@ internal suspend fun StateFlow<WarpScanUiState>.awaitFreshWarpNode(): WarpEndpoi
 object WarpScanCoordinator {
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val scanGeneration = AtomicLong(0L)
+    private val verifyGeneration = AtomicLong(0L)
     private var activeJob: Job? = null
+    private var verifyJob: Job? = null
+    private var activePass: WarpVerifyPass? = null
+    private var passProtocol: WarpTransportProtocol? = null
     private var preScanNodes: List<WarpEndpoint> = emptyList()
     private var loadedProtocol: WarpTransportProtocol? = null
     private var launched = false
@@ -479,11 +564,17 @@ object WarpScanCoordinator {
         if (_state.value.isScanning) return
         val protocol = store.getWarpProtocol()
         saveScrollPosition(0, 0)
-        syncExternalNodes(store.getWarpNodes(protocol), protocol)
+        syncExternalNodes(store, store.getWarpNodes(protocol), protocol)
     }
 
-    internal fun syncExternalNodes(nodes: List<WarpEndpoint>, protocol: WarpTransportProtocol) {
+    internal fun syncExternalNodes(
+        store: PrefsStore,
+        nodes: List<WarpEndpoint>,
+        protocol: WarpTransportProtocol
+    ) {
         if (_state.value.isScanning) return
+        // A newer list arrives from outside: the pass over the old one is over.
+        stopVerifyPass(store)
         val clean = nodes.filter(protocol::accepts).distinctBy { it.nodeKey }
         loadedProtocol = protocol
         _state.value = WarpScanUiState(
@@ -529,8 +620,11 @@ object WarpScanCoordinator {
         if (_state.value.isScanning) return
         val protocol = store.getWarpProtocol()
         store.setWarpScanScope(scope)
-        val verifyGoogle = store.isConnectivityCheckEnabled()
+        // A refresh lists every node first. Connectivity is measured node by node
+        // once the list is complete, never while it is still growing.
+        val testConnectivity = store.isConnectivityCheckEnabled()
         val gen = scanGeneration.incrementAndGet()
+        stopVerifyPass(store)
         preScanNodes = _state.value.nodes.ifEmpty { store.getWarpNodes() }
         _state.value = WarpScanUiState(
             isScanning = true,
@@ -542,26 +636,20 @@ object WarpScanCoordinator {
                 fullScan = fullScan,
                 scope = scope,
                 persistResult = false,
-                protocol = protocol,
-                verifyGoogle = verifyGoogle
+                protocol = protocol
             ) { progress ->
                 if (!progress.scanning) return@scanEndpoints
                 appScope.launch progressUpdate@{
                     if (scanGeneration.get() != gen || !_state.value.isScanning) return@progressUpdate
                     val total = progress.total.coerceAtLeast(1L).toInt()
                     val scanned = progress.scanned.toInt().coerceIn(0, total)
-                    // The native list contains only completed checks, not raw handshake counts.
+                    // The native list holds every endpoint that completed its handshake.
                     val nodes = progress.nodes.orEmpty()
                     if (nodes.isNotEmpty() && !protocol.accepts(nodes.first())) return@progressUpdate
                     // Make the first result available to offline list requests. Only
                     // save again on completion or stop, not on each progress tick.
                     if (nodes.isNotEmpty() && !_state.value.hasFreshNodes) store.saveWarpNodes(nodes, protocol)
-                    val label = when (progress.phase) {
-                        "masque" -> "MASQUE $scanned/$total"
-                        "verifying_google" -> "验证连通性"
-                        "detecting_region" -> "识别地区"
-                        else -> "扫描 $scanned/$total"
-                    }
+                    val label = if (progress.phase == "masque") "MASQUE $scanned/$total" else "扫描 $scanned/$total"
                     _state.value = WarpScanUiState(
                         isScanning = true,
                         scanned = scanned,
@@ -590,8 +678,97 @@ object WarpScanCoordinator {
                 hasFreshNodes = fresh.isNotEmpty()
             )
             preScanNodes = emptyList()
+            if (testConnectivity && fresh.isNotEmpty()) {
+                startVerifyPass(store, warpRepo, _state.value.nodes, protocol, fullScan)
+            }
         }
     }
+
+    /**
+     * Runs the connectivity pass over a freshly refreshed list: one node at a time
+     * from the top, passing nodes lifted to the front and failures pushed to the
+     * bottom. It ends with the list, a stop request or a node selection, and only
+     * the next refresh starts another one.
+     */
+    private fun startVerifyPass(
+        store: PrefsStore,
+        repo: WarpRepository,
+        nodes: List<WarpEndpoint>,
+        protocol: WarpTransportProtocol,
+        fullScan: Boolean
+    ) {
+        stopVerifyPass(store)
+        if (!NativeVpnCore.loaded) return
+        val order = WarpVerifyPass(nodes)
+        if (order.total == 0) return
+        val gen = verifyGeneration.incrementAndGet()
+        activePass = order
+        passProtocol = protocol
+        _state.value = _state.value.copy(
+            verifying = true,
+            verified = 0,
+            verifyTotal = order.total,
+            failedNodes = emptySet(),
+            summaryText = verifyProgress(order)
+        )
+        verifyJob = appScope.launch {
+            while (isActive && verifyGeneration.get() == gen && protocol == store.getWarpProtocol()) {
+                val node = order.current() ?: break
+                when (val probe = repo.verifyNode(node, fullScan)) {
+                    is WarpNodeProbe.Passed -> order.pass(node, probe.rttMs)
+                    WarpNodeProbe.Failed -> order.fail(node)
+                    // The pass was stopped while this node was in flight.
+                    WarpNodeProbe.Canceled -> break
+                }
+                if (verifyGeneration.get() != gen) return@launch
+                _state.value = _state.value.copy(
+                    nodes = order.snapshot(),
+                    verified = order.tested,
+                    verifyTotal = order.total,
+                    failedNodes = order.failedKeys(),
+                    summaryText = verifyProgress(order)
+                )
+            }
+            if (verifyGeneration.get() == gen) finalizeVerifyPass(store, stopped = false)
+        }
+    }
+
+    /** Stops the pass and keeps the ordering measured so far. */
+    private fun stopVerifyPass(store: PrefsStore) {
+        if (verifyJob == null && activePass == null) return
+        verifyGeneration.incrementAndGet()
+        verifyJob?.cancel()
+        // A node already blocked inside the core must not outlive the pass.
+        NativeVpnCore.cancelWarpVerifySafely()
+        finalizeVerifyPass(store, stopped = true)
+    }
+
+    private fun finalizeVerifyPass(store: PrefsStore, stopped: Boolean) {
+        val order = activePass ?: return
+        val protocol = passProtocol ?: store.getWarpProtocol()
+        verifyJob = null
+        activePass = null
+        passProtocol = null
+        val nodes = order.snapshot()
+        if (nodes.isNotEmpty()) store.saveWarpNodes(nodes, protocol)
+        val passed = order.passedCount
+        val summaryText = when {
+            stopped -> "已停止连通性测试 · 已完成 ${order.tested}/${order.total} · ${summary(nodes)}"
+            order.failedCount == 0 -> "连通性测试全部通过 · ${summary(nodes)}"
+            else -> "连通性测试 ${passed} 个通过 · ${order.failedCount} 个失败或超时已置于底部 · ${summary(nodes)}"
+        }
+        _state.value = _state.value.copy(
+            nodes = nodes,
+            verifying = false,
+            verified = order.tested,
+            verifyTotal = order.total,
+            failedNodes = order.failedKeys(),
+            summaryText = summaryText
+        )
+    }
+
+    private fun verifyProgress(order: WarpVerifyPass): String =
+        "连通性测试 ${order.tested}/${order.total} · 已通过 ${order.passedCount}"
 
     /**
      * A connection requested during a refresh consumes its first usable result.
@@ -635,6 +812,9 @@ object WarpScanCoordinator {
         displayedNodes: List<WarpEndpoint>,
         forConnection: Boolean = false
     ) {
+        // A selection or a stop press ends the pass as well; only a new refresh
+        // starts another one.
+        stopVerifyPass(store)
         val current = _state.value
         if (!current.isScanning) return
         scanGeneration.incrementAndGet()
